@@ -285,13 +285,23 @@ MOD_EXPORT ModResult mod_update(ModError*) {
             cull_off(bo_model(g_lastBo));
         }
         g_cullMode = (g_cullMode + 1) % 3;
-        mods::log::info(g_cullMode == 0   ? "cull mode: SWAPPED"
-                        : g_cullMode == 1 ? "cull mode: NONE"
-                                          : "cull mode: UNTOUCHED");
+        if (g_cullMode == 0) {
+            mods::log::info("cull mode: SWAPPED");
+        } else if (g_cullMode == 1) {
+            mods::log::info("cull mode: NONE");
+        } else {
+            mods::log::info("cull mode: UNTOUCHED");
+        }
     }
     if (mDoCPd_c::getTrigZ(PAD_1)) {
         g_axis = (g_axis + 1) % 3;
-        mods::log::info(g_axis == 0 ? "flip axis: X" : g_axis == 1 ? "flip axis: Y" : "flip axis: Z");
+        if (g_axis == 0) {
+            mods::log::info("flip axis: X");
+        } else if (g_axis == 1) {
+            mods::log::info("flip axis: Y");
+        } else {
+            mods::log::info("flip axis: Z");
+        }
     }
     return MOD_OK;
 }
