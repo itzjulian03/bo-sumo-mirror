@@ -7,11 +7,16 @@
 //   * Around his draw the scale stays negative. A negative scale flips triangle winding, so front/back
 //     culling is swapped on his materials. Restored when he stops being mirrored and when the mod unloads.
 //
-// UNVERIFIED NAMES (the compiler will tell us): daNpcWrestler_c::Execute, daNpcWrestler_c::Draw,
-// daNpcWrestler_c::mpMorf (may be mpMorf[0] or something else), mDoExt_McaMorfSO::getModel, and the
-// J3D getters. If the model member has another name, change bo_model() below.
+// Culling: swapped on his materials, and the materials' display lists are rebuilt (that rebuild is what
+// makes the swap actually take effect). Flip axis is X.
 //
-// Build marker in the log: BO-MIRROR-5
+// Rules for the match (Bo only grabs and side-steps):
+//   * Bo's slap (2) is turned into a grab (3) and his stand-still (4) into a side step (1). The game's
+//     own RNG still picks everything else.
+//   * Linkle's slap press (B) is blocked. When she tries it, Bo is forced to grab: right away if he is waiting, or as soon as
+//     his current side step ends (the window below is long enough to outlast one).
+//
+// Build marker in the log: BO-MIRROR-7
 
 #include "mods/service.hpp"
 #include "mods/svc/config.h"
@@ -19,8 +24,8 @@
 #include "mods/svc/log.hpp"
 
 #include "d/actor/d_a_npc_wrestler.h"
+#include "d/actor/d_a_alink.h"
 #include "d/d_com_inf_game.h"
-#include "m_Do/m_Do_controller_pad.h"
 
 #include <cmath>
 #include <cstdint>
@@ -34,6 +39,9 @@ IMPORT_SERVICE(ConfigService, svc_config);
 
 DEFINE_HOOK(&daNpcWrestler_c::Execute, WrestlerExecute);
 DEFINE_HOOK(&daNpcWrestler_c::Draw, WrestlerDraw);
+// sumouWait is declared `inline` in the header, so it can't be named in C++ from a mod; hook by symbol.
+DEFINE_HOOK_SYMBOL("daNpcWrestler_c::sumouWait", bool(daNpcWrestler_c*, void*), WrestlerSumouWait);
+DEFINE_HOOK(&daAlink_c::setStickData, LinkSetStickData);
 
 namespace {
 
@@ -44,9 +52,8 @@ ConfigVarHandle g_varCullNone = 0;  // true = culling OFF instead of swapped (te
 
 bool g_mirror = true;
 bool g_swapCull = true;
-bool g_cullNone = true;
+bool g_cullNone = false;
 int64_t g_axis = 0;
-int g_cullMode = 0;  // live test (press Y): 0 = swapped, 1 = none, 2 = untouched
 
 // Last Bo we touched, so mod_shutdown can undo our changes.
 daNpcWrestler_c* g_lastBo = nullptr;
@@ -173,7 +180,7 @@ void cull_on(J3DModel* m) {
     for (u16 i = 0; i < n; ++i) {
         J3DColorBlock* cb = d->getMaterialNodePointer(i)->getColorBlock();
         saved[i] = cb->getCullMode();
-        cb->setCullMode(static_cast<u8>(g_cullMode == 1 ? 0 : swap_cull(saved[i])));
+        cb->setCullMode(static_cast<u8>(g_cullNone ? 0 : swap_cull(saved[i])));
     }
     int r = 0;
     for (u16 i = 0; i < n; ++i) {
@@ -247,10 +254,10 @@ HookAction on_bo_draw_pre(ModContext*, void* args, void*, void*) {
             mods::log::info("linkle_mirror: Bo is MIRRORED (draw hook running)");
         }
         flip_axis(m, true, g_axis);
-        if (g_cullMode == 2) {
-            cull_off(m);
-        } else {
+        if (g_swapCull) {
             cull_on(m);
+        } else {
+            cull_off(m);
         }
     } else {
         flip_axis(m, false, g_axis);
@@ -261,6 +268,73 @@ HookAction on_bo_draw_pre(ModContext*, void* args, void*, void*) {
 }
 
 void on_bo_draw_post(ModContext*, void*, void*, void*) {}
+
+// ---------------------------------------------------------------------------------------------
+// Sumo rules: Bo only grabs and side-steps; Linkle can't slap
+// ---------------------------------------------------------------------------------------------
+
+enum BoAction : int {
+    BO_WALK = 1,  // side step
+    BO_SLAP = 2,
+    BO_GRAB = 3,  // tackle / grab
+    BO_STAND = 4,
+};
+
+uint32_t g_forceGrabUntil = 0;  // frame until which Bo is forced to grab (after Linkle tries to slap)
+
+bool in_bo_match() {
+    return static_cast<uint32_t>(g_frame - g_lastBoFrame) <= 3;
+}
+
+int constrain_bo_action(int a) {
+    if (g_frame < g_forceGrabUntil) {
+        return BO_GRAB;
+    }
+    if (a == BO_SLAP) {
+        return BO_GRAB;
+    }
+    if (a == BO_STAND) {
+        return BO_WALK;
+    }
+    return a;
+}
+
+// Runs only while Bo is in his wait state. The original rolls sumouAI() on the first frame of the state;
+// the pre-hook fixes later frames (when the action is carried out) and the post-hook fixes the new roll.
+HookAction on_sumou_wait_pre(ModContext*, void* args, void*, void*) {
+    auto* w = mods::arg<daNpcWrestler_c*>(args, 0);
+    if (is_bo(w)) {
+        w->mWrestlerAction = constrain_bo_action(w->mWrestlerAction);
+    }
+    return HOOK_CONTINUE;
+}
+
+void on_sumou_wait_post(ModContext*, void* args, void*, void*) {
+    auto* w = mods::arg<daNpcWrestler_c*>(args, 0);
+    if (is_bo(w)) {
+        w->mWrestlerAction = constrain_bo_action(w->mWrestlerAction);
+    }
+}
+
+// Linkle: swallow the slap button during a Bo match, and leave Bo open for a grab.
+void on_set_stick_data_post(ModContext*, void* args, void*, void*) {
+    if (!in_bo_match()) {
+        return;
+    }
+    auto* link = mods::arg<daAlink_c*>(args, 0);
+    if (link->mProcID < daAlink_c::PROC_SUMOU_READY || link->mProcID > daAlink_c::PROC_SUMOU_SHIKO) {
+        return;
+    }
+    if (link->mItemTrigger & daAlink_c::BTN_B) {
+        link->mItemTrigger = static_cast<decltype(link->mItemTrigger)>(
+            link->mItemTrigger & ~static_cast<int>(daAlink_c::BTN_B));
+        g_forceGrabUntil = g_frame + 150;
+    }
+    if (link->mItemButton & daAlink_c::BTN_B) {
+        link->mItemButton = static_cast<decltype(link->mItemButton)>(
+            link->mItemButton & ~static_cast<int>(daAlink_c::BTN_B));
+    }
+}
 
 ModResult register_int(const char* name, int64_t def, ConfigVarHandle* out) {
     ConfigVarDesc d = CONFIG_VAR_DESC_INIT;
@@ -285,7 +359,7 @@ extern "C" {
 MOD_EXPORT ModResult mod_initialize(ModError* error) {
     if (register_bool("mirror_bo", true, &g_varMirror) != MOD_OK ||
         register_bool("swap_cull", true, &g_varCull) != MOD_OK ||
-        register_bool("cull_none", true, &g_varCullNone) != MOD_OK ||
+        register_bool("cull_none", false, &g_varCullNone) != MOD_OK ||
         register_int("bo_axis", 0, &g_varAxis) != MOD_OK)
     {
         return mods::set_error(error, MOD_ERROR, "failed to register config vars");
@@ -304,7 +378,16 @@ MOD_EXPORT ModResult mod_initialize(ModError* error) {
         return mods::set_error(error, MOD_ERROR, "failed to hook daNpcWrestler_c::Draw");
     }
 
-    mods::log::info("linkle_mirror initialized (build marker: BO-MIRROR-5)");
+    if (mods::hook::add_pre<WrestlerSumouWait>(on_sumou_wait_pre) != MOD_OK ||
+        mods::hook::add_post<WrestlerSumouWait>(on_sumou_wait_post) != MOD_OK)
+    {
+        mods::log::info("linkle_mirror: could not hook sumouWait, Bo keeps his normal moves");
+    }
+    if (mods::hook::add_post<LinkSetStickData>(on_set_stick_data_post) != MOD_OK) {
+        mods::log::info("linkle_mirror: could not hook setStickData, Linkle's slap is not blocked");
+    }
+
+    mods::log::info("linkle_mirror initialized (build marker: BO-MIRROR-7)");
     return MOD_OK;
 }
 
@@ -312,31 +395,6 @@ MOD_EXPORT ModResult mod_update(ModError*) {
     ++g_frame;
     refresh_config();
 
-    // Live test keys: Y cycles the cull mode, Z cycles the flip axis.
-    const bool boRecent = g_lastBo != nullptr && static_cast<uint32_t>(g_frame - g_lastBoFrame) <= 3;
-    if (mDoCPd_c::getTrigY(PAD_1)) {
-        if (boRecent) {
-            cull_off(bo_model(g_lastBo));
-        }
-        g_cullMode = (g_cullMode + 1) % 3;
-        if (g_cullMode == 0) {
-            mods::log::info("cull mode: SWAPPED");
-        } else if (g_cullMode == 1) {
-            mods::log::info("cull mode: NONE");
-        } else {
-            mods::log::info("cull mode: UNTOUCHED");
-        }
-    }
-    if (mDoCPd_c::getTrigZ(PAD_1)) {
-        g_axis = (g_axis + 1) % 3;
-        if (g_axis == 0) {
-            mods::log::info("flip axis: X");
-        } else if (g_axis == 1) {
-            mods::log::info("flip axis: Y");
-        } else {
-            mods::log::info("flip axis: Z");
-        }
-    }
     return MOD_OK;
 }
 
