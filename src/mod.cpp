@@ -11,7 +11,7 @@
 // daNpcWrestler_c::mpMorf (may be mpMorf[0] or something else), mDoExt_McaMorfSO::getModel, and the
 // J3D getters. If the model member has another name, change bo_model() below.
 //
-// Build marker in the log: BO-MIRROR-4
+// Build marker in the log: BO-MIRROR-5
 
 #include "mods/service.hpp"
 #include "mods/svc/config.h"
@@ -46,7 +46,7 @@ bool g_mirror = true;
 bool g_swapCull = true;
 bool g_cullNone = true;
 int64_t g_axis = 0;
-int g_cullMode = 1;  // live test (press Y): 0 = swapped, 1 = none, 2 = untouched
+int g_cullMode = 0;  // live test (press Y): 0 = swapped, 1 = none, 2 = untouched
 
 // Last Bo we touched, so mod_shutdown can undo our changes.
 daNpcWrestler_c* g_lastBo = nullptr;
@@ -134,6 +134,32 @@ uint8_t swap_cull(uint8_t c) {
     return c;
 }
 
+// Cull mode is baked into each material's display list when the model loads, so after changing it the
+// list has to be rebuilt. Which rebuild function exists is not known, so try whichever compiles.
+// Returns 0 = none available, 1 = makeSharedDisplayList, 2 = makeDisplayList.
+template <class M>
+int rebake_material(M* m) {
+    if constexpr (requires { m->makeSharedDisplayList(); }) {
+        m->makeSharedDisplayList();
+        return 1;
+    } else if constexpr (requires { m->makeDisplayList(); }) {
+        m->makeDisplayList();
+        return 2;
+    } else {
+        return 0;
+    }
+}
+
+void log_rebake(int r) {
+    if (r == 1) {
+        mods::log::info("cull: rebuilt display lists (makeSharedDisplayList)");
+    } else if (r == 2) {
+        mods::log::info("cull: rebuilt display lists (makeDisplayList)");
+    } else {
+        mods::log::info("cull: NO display list rebuild function found");
+    }
+}
+
 void cull_on(J3DModel* m) {
     if (m == nullptr) {
         return;
@@ -149,6 +175,11 @@ void cull_on(J3DModel* m) {
         saved[i] = cb->getCullMode();
         cb->setCullMode(static_cast<u8>(g_cullMode == 1 ? 0 : swap_cull(saved[i])));
     }
+    int r = 0;
+    for (u16 i = 0; i < n; ++i) {
+        r = rebake_material(d->getMaterialNodePointer(i));
+    }
+    log_rebake(r);
     g_saved[d] = saved;
 }
 
@@ -164,6 +195,9 @@ void cull_off(J3DModel* m) {
     const u16 nowCount = d->getMaterialNum();
     for (u16 i = 0; i < it->second.size() && i < nowCount; ++i) {
         d->getMaterialNodePointer(i)->getColorBlock()->setCullMode(it->second[i]);
+    }
+    for (u16 i = 0; i < it->second.size() && i < nowCount; ++i) {
+        rebake_material(d->getMaterialNodePointer(i));
     }
     g_saved.erase(it);
 }
@@ -270,7 +304,7 @@ MOD_EXPORT ModResult mod_initialize(ModError* error) {
         return mods::set_error(error, MOD_ERROR, "failed to hook daNpcWrestler_c::Draw");
     }
 
-    mods::log::info("linkle_mirror initialized (build marker: BO-MIRROR-4)");
+    mods::log::info("linkle_mirror initialized (build marker: BO-MIRROR-5)");
     return MOD_OK;
 }
 
