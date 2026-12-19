@@ -1,19 +1,17 @@
-// linkle_mirror (Bo version): mirror BO / the wrestler instead of Linkle.
-// Linkle is left completely untouched. Only daNpcWrestler_c's model is flipped left-to-right, so his
-// face ends up on the same side as hers.
+// linkle_mirror (Bo version): mirror Bo (daNpcWrestler_c, type 0) so his face ends up on the same side
+// as Linkle's. Linkle and the Elder Goron are left completely untouched.
 //
 // How it works:
-//   * Around the wrestler's Execute, his J3D model's base scale on one axis (bo_axis, default X) is
-//     forced negative, so his skeleton and his animations (sumo moves included) are computed mirrored.
-//   * Around his draw the scale stays negative, and a negative scale flips triangle winding, so we swap
-//     front/back culling on his materials. It is restored as soon as he stops being mirrored, and when
-//     the mod unloads.
+//   * Around Bo's Execute, his J3D model's base scale on one axis (bo_axis, default X) is forced
+//     negative, so his skeleton and animations (sumo moves included) are computed mirrored.
+//   * Around his draw the scale stays negative. A negative scale flips triangle winding, so front/back
+//     culling is swapped on his materials. Restored when he stops being mirrored and when the mod unloads.
 //
 // UNVERIFIED NAMES (the compiler will tell us): daNpcWrestler_c::Execute, daNpcWrestler_c::Draw,
 // daNpcWrestler_c::mpMorf (may be mpMorf[0] or something else), mDoExt_McaMorfSO::getModel, and the
 // J3D getters. If the model member has another name, change bo_model() below.
 //
-// Build marker in the log: BO-MIRROR-1
+// Build marker in the log: BO-MIRROR-2
 
 #include "mods/service.hpp"
 #include "mods/svc/config.h"
@@ -38,7 +36,7 @@ DEFINE_HOOK(&daNpcWrestler_c::Draw, WrestlerDraw);
 
 namespace {
 
-ConfigVarHandle g_varMirror = 0;    // true = mirror the wrestler
+ConfigVarHandle g_varMirror = 0;    // true = mirror Bo
 ConfigVarHandle g_varCull = 0;      // true = swap culling while he is mirrored
 ConfigVarHandle g_varAxis = 0;      // axis flipped on his model: 0 = X, 1 = Y, 2 = Z
 ConfigVarHandle g_varCullNone = 0;  // true = culling OFF instead of swapped (test option)
@@ -48,7 +46,7 @@ bool g_swapCull = true;
 bool g_cullNone = false;
 int64_t g_axis = 0;
 
-// Last wrestler we touched, so mod_shutdown can undo our changes.
+// Last Bo we touched, so mod_shutdown can undo our changes.
 daNpcWrestler_c* g_lastBo = nullptr;
 uint32_t g_frame = 0;
 uint32_t g_lastBoFrame = 0xFFFFFF00u;
@@ -57,12 +55,17 @@ bool g_announced = false;
 // Original cull mode of every material, per model data (the data can be shared by several actors).
 std::unordered_map<J3DModelData*, std::vector<uint8_t>> g_saved;
 
+// Type 0 is Bo, type 1 is the Elder Goron.
+bool is_bo(daNpcWrestler_c* w) {
+    return w != nullptr && w->getWrestlerType() == 0;
+}
+
 // ---- change this one function if the wrestler's model member has a different name ----
 J3DModel* bo_model(daNpcWrestler_c* w) {
-    if (w == nullptr || w->mpMorf[0] == nullptr) {
+    if (w == nullptr || w->mAnm_p == nullptr) {
         return nullptr;
     }
-    return w->mpMorf[0]->getModel();
+    return w->mAnm_p->getModel();
 }
 // --------------------------------------------------------------------------------------
 
@@ -154,6 +157,9 @@ void cull_off(J3DModel* m) {
 // Flip before his execute so his skeleton and animations are computed mirrored.
 HookAction on_bo_execute_pre(ModContext*, void* args, void*, void*) {
     auto* bo = mods::arg<daNpcWrestler_c*>(args, 0);
+    if (!is_bo(bo)) {
+        return HOOK_CONTINUE;
+    }
     g_lastBo = bo;
     g_lastBoFrame = g_frame;
     if (g_mirror) {
@@ -165,6 +171,9 @@ HookAction on_bo_execute_pre(ModContext*, void* args, void*, void*) {
 // Keep the flip through the draw; if the mod is switched off, put him back.
 void on_bo_execute_post(ModContext*, void* args, void*, void*) {
     auto* bo = mods::arg<daNpcWrestler_c*>(args, 0);
+    if (!is_bo(bo)) {
+        return;
+    }
     J3DModel* m = bo_model(bo);
     flip_axis(m, g_mirror, g_axis);
     if (!g_mirror) {
@@ -176,6 +185,9 @@ void on_bo_execute_post(ModContext*, void* args, void*, void*) {
 // call could undo it before the GPU work runs).
 HookAction on_bo_draw_pre(ModContext*, void* args, void*, void*) {
     auto* bo = mods::arg<daNpcWrestler_c*>(args, 0);
+    if (!is_bo(bo)) {
+        return HOOK_CONTINUE;
+    }
     J3DModel* m = bo_model(bo);
     g_lastBo = bo;
     g_lastBoFrame = g_frame;
@@ -241,7 +253,7 @@ MOD_EXPORT ModResult mod_initialize(ModError* error) {
         return mods::set_error(error, MOD_ERROR, "failed to hook daNpcWrestler_c::Draw");
     }
 
-    mods::log::info("linkle_mirror initialized (build marker: BO-MIRROR-1)");
+    mods::log::info("linkle_mirror initialized (build marker: BO-MIRROR-2)");
     return MOD_OK;
 }
 
