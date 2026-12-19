@@ -11,7 +11,7 @@
 // daNpcWrestler_c::mpMorf (may be mpMorf[0] or something else), mDoExt_McaMorfSO::getModel, and the
 // J3D getters. If the model member has another name, change bo_model() below.
 //
-// Build marker in the log: BO-MIRROR-3
+// Build marker in the log: BO-MIRROR-4
 
 #include "mods/service.hpp"
 #include "mods/svc/config.h"
@@ -20,6 +20,7 @@
 
 #include "d/actor/d_a_npc_wrestler.h"
 #include "d/d_com_inf_game.h"
+#include "m_Do/m_Do_controller_pad.h"
 
 #include <cmath>
 #include <cstdint>
@@ -45,6 +46,7 @@ bool g_mirror = true;
 bool g_swapCull = true;
 bool g_cullNone = true;
 int64_t g_axis = 0;
+int g_cullMode = 1;  // live test (press Y): 0 = swapped, 1 = none, 2 = untouched
 
 // Last Bo we touched, so mod_shutdown can undo our changes.
 daNpcWrestler_c* g_lastBo = nullptr;
@@ -91,6 +93,9 @@ void refresh_config() {
     if (svc_config->get_bool(mod_ctx, g_varCullNone, &b) == MOD_OK) {
         g_cullNone = b;
     }
+}
+
+void load_axis_from_config() {
     int64_t i = 0;
     if (svc_config->get_int(mod_ctx, g_varAxis, &i) == MOD_OK) {
         g_axis = i;
@@ -142,7 +147,7 @@ void cull_on(J3DModel* m) {
     for (u16 i = 0; i < n; ++i) {
         J3DColorBlock* cb = d->getMaterialNodePointer(i)->getColorBlock();
         saved[i] = cb->getCullMode();
-        cb->setCullMode(static_cast<u8>(g_cullNone ? 0 : swap_cull(saved[i])));
+        cb->setCullMode(static_cast<u8>(g_cullMode == 1 ? 0 : swap_cull(saved[i])));
     }
     g_saved[d] = saved;
 }
@@ -208,10 +213,10 @@ HookAction on_bo_draw_pre(ModContext*, void* args, void*, void*) {
             mods::log::info("linkle_mirror: Bo is MIRRORED (draw hook running)");
         }
         flip_axis(m, true, g_axis);
-        if (g_swapCull) {
-            cull_on(m);
-        } else {
+        if (g_cullMode == 2) {
             cull_off(m);
+        } else {
+            cull_on(m);
         }
     } else {
         flip_axis(m, false, g_axis);
@@ -252,6 +257,7 @@ MOD_EXPORT ModResult mod_initialize(ModError* error) {
         return mods::set_error(error, MOD_ERROR, "failed to register config vars");
     }
     refresh_config();
+    load_axis_from_config();
 
     if (mods::hook::add_pre<WrestlerExecute>(on_bo_execute_pre) != MOD_OK ||
         mods::hook::add_post<WrestlerExecute>(on_bo_execute_post) != MOD_OK)
@@ -264,13 +270,29 @@ MOD_EXPORT ModResult mod_initialize(ModError* error) {
         return mods::set_error(error, MOD_ERROR, "failed to hook daNpcWrestler_c::Draw");
     }
 
-    mods::log::info("linkle_mirror initialized (build marker: BO-MIRROR-3)");
+    mods::log::info("linkle_mirror initialized (build marker: BO-MIRROR-4)");
     return MOD_OK;
 }
 
 MOD_EXPORT ModResult mod_update(ModError*) {
     ++g_frame;
     refresh_config();
+
+    // Live test keys: Y cycles the cull mode, Z cycles the flip axis.
+    const bool boRecent = g_lastBo != nullptr && static_cast<uint32_t>(g_frame - g_lastBoFrame) <= 3;
+    if (mDoCPd_c::getTrigY(PAD_1)) {
+        if (boRecent) {
+            cull_off(bo_model(g_lastBo));
+        }
+        g_cullMode = (g_cullMode + 1) % 3;
+        mods::log::info(g_cullMode == 0   ? "cull mode: SWAPPED"
+                        : g_cullMode == 1 ? "cull mode: NONE"
+                                          : "cull mode: UNTOUCHED");
+    }
+    if (mDoCPd_c::getTrigZ(PAD_1)) {
+        g_axis = (g_axis + 1) % 3;
+        mods::log::info(g_axis == 0 ? "flip axis: X" : g_axis == 1 ? "flip axis: Y" : "flip axis: Z");
+    }
     return MOD_OK;
 }
 
