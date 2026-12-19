@@ -11,7 +11,7 @@
 // daNpcWrestler_c::mpMorf (may be mpMorf[0] or something else), mDoExt_McaMorfSO::getModel, and the
 // J3D getters. If the model member has another name, change bo_model() below.
 //
-// Build marker in the log: BO-MIRROR-2
+// Build marker in the log: BO-MIRROR-3
 
 #include "mods/service.hpp"
 #include "mods/svc/config.h"
@@ -43,7 +43,7 @@ ConfigVarHandle g_varCullNone = 0;  // true = culling OFF instead of swapped (te
 
 bool g_mirror = true;
 bool g_swapCull = true;
-bool g_cullNone = false;
+bool g_cullNone = true;
 int64_t g_axis = 0;
 
 // Last Bo we touched, so mod_shutdown can undo our changes.
@@ -246,7 +246,7 @@ extern "C" {
 MOD_EXPORT ModResult mod_initialize(ModError* error) {
     if (register_bool("mirror_bo", true, &g_varMirror) != MOD_OK ||
         register_bool("swap_cull", true, &g_varCull) != MOD_OK ||
-        register_bool("cull_none", false, &g_varCullNone) != MOD_OK ||
+        register_bool("cull_none", true, &g_varCullNone) != MOD_OK ||
         register_int("bo_axis", 0, &g_varAxis) != MOD_OK)
     {
         return mods::set_error(error, MOD_ERROR, "failed to register config vars");
@@ -264,7 +264,7 @@ MOD_EXPORT ModResult mod_initialize(ModError* error) {
         return mods::set_error(error, MOD_ERROR, "failed to hook daNpcWrestler_c::Draw");
     }
 
-    mods::log::info("linkle_mirror initialized (build marker: BO-MIRROR-2)");
+    mods::log::info("linkle_mirror initialized (build marker: BO-MIRROR-3)");
     return MOD_OK;
 }
 
