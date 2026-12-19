@@ -61,11 +61,22 @@ bool is_bo(daNpcWrestler_c* w) {
 }
 
 // ---- change this one function if the wrestler's model member has a different name ----
+// mAnm_p is protected in daNpcF_c; a derived class may read it through its own type.
+struct BoAccess : daNpcWrestler_c {
+    static J3DModel* model_of(daNpcWrestler_c* w) {
+        auto* a = static_cast<BoAccess*>(w);
+        if (a->mAnm_p == nullptr) {
+            return nullptr;
+        }
+        return a->mAnm_p->getModel();
+    }
+};
+
 J3DModel* bo_model(daNpcWrestler_c* w) {
-    if (w == nullptr || w->mAnm_p == nullptr) {
+    if (w == nullptr) {
         return nullptr;
     }
-    return w->mAnm_p->getModel();
+    return BoAccess::model_of(w);
 }
 // --------------------------------------------------------------------------------------
 
