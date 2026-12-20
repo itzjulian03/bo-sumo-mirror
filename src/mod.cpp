@@ -16,7 +16,7 @@
 //   * Linkle's slap press (B) is blocked. When she tries it, Bo is forced to grab: right away if he is waiting, or as soon as
 //     his current side step ends (the window below is long enough to outlast one).
 //
-// Build marker in the log: BO-MIRROR-7
+// Build marker in the log: BO-MIRROR-9
 
 #include "mods/service.hpp"
 #include "mods/svc/config.h"
@@ -42,6 +42,8 @@ DEFINE_HOOK(&daNpcWrestler_c::Draw, WrestlerDraw);
 // sumouWait is declared `inline` in the header, so it can't be named in C++ from a mod; hook by symbol.
 DEFINE_HOOK_SYMBOL("daNpcWrestler_c::sumouWait", bool(daNpcWrestler_c*, void*), WrestlerSumouWait);
 DEFINE_HOOK(&daAlink_c::setStickData, LinkSetStickData);
+// correctGraspPosAngle is also declared `inline`, so hook it by symbol too.
+DEFINE_HOOK_SYMBOL("daNpcWrestler_c::correctGraspPosAngle", void(daNpcWrestler_c*, bool), WrestlerGrasp);
 
 namespace {
 
@@ -60,6 +62,10 @@ daNpcWrestler_c* g_lastBo = nullptr;
 uint32_t g_frame = 0;
 uint32_t g_lastBoFrame = 0xFFFFFF00u;
 bool g_announced = false;
+
+// Linkle, captured in the setStickData hook (she only counts while she is in a sumo proc).
+daAlink_c* g_link = nullptr;
+uint32_t g_linkFrame = 0xFFFFFF00u;
 
 // Original cull mode of every material, per model data (the data can be shared by several actors).
 std::unordered_map<J3DModelData*, std::vector<uint8_t>> g_saved;
@@ -211,6 +217,57 @@ void cull_off(J3DModel* m) {
 
 // ---------------------------------------------------------------------------------------------
 
+// ---------------------------------------------------------------------------------------------
+// Push balance: Bo pushes harder, Linkle pushes weaker.
+// While they are close together, how far Bo moved this frame toward (or away from) Linkle is rescaled,
+// and Linkle is shifted by the same extra amount so they stay locked together.
+//   along > 0  : Bo is pushing her      -> multiplied by BO_PUSH_SCALE
+//   along < 0  : she is pushing him     -> multiplied by LINK_PUSH_SCALE
+// Set both to 1.0 to turn this off.
+// ---------------------------------------------------------------------------------------------
+
+constexpr float BO_PUSH_SCALE = 1.5f;
+constexpr float LINK_PUSH_SCALE = 0.6f;
+
+bool g_prevValid = false;
+float g_prevBoX = 0.0f;
+float g_prevBoZ = 0.0f;
+
+void apply_push_scale(daNpcWrestler_c* bo) {
+    daAlink_c* link = g_link;
+    if (link == nullptr || static_cast<uint32_t>(g_frame - g_linkFrame) > 3 ||
+        link->mProcID < daAlink_c::PROC_SUMOU_READY || link->mProcID > daAlink_c::PROC_SUMOU_SHIKO)
+    {
+        g_prevValid = false;
+        return;
+    }
+
+    const float bx = bo->current.pos.x;
+    const float bz = bo->current.pos.z;
+    const float dx = link->current.pos.x - bx;
+    const float dz = link->current.pos.z - bz;
+    const float dist = std::sqrt(dx * dx + dz * dz);
+    const float nearDist = bo->field_0xbdc != nullptr ? bo->field_0xbdc->grapple_distance * 1.5f : 300.0f;
+
+    if (g_prevValid && dist > 1.0f && dist <= nearDist) {
+        const float ux = dx / dist;
+        const float uz = dz / dist;
+        const float along = (bx - g_prevBoX) * ux + (bz - g_prevBoZ) * uz;
+        if (std::fabs(along) > 0.5f) {
+            const float k = along > 0.0f ? BO_PUSH_SCALE : LINK_PUSH_SCALE;
+            const float extra = (k - 1.0f) * along;
+            bo->current.pos.x += ux * extra;
+            bo->current.pos.z += uz * extra;
+            link->current.pos.x += ux * extra;
+            link->current.pos.z += uz * extra;
+        }
+    }
+
+    g_prevBoX = bo->current.pos.x;
+    g_prevBoZ = bo->current.pos.z;
+    g_prevValid = true;
+}
+
 // Flip before his execute so his skeleton and animations are computed mirrored.
 HookAction on_bo_execute_pre(ModContext*, void* args, void*, void*) {
     auto* bo = mods::arg<daNpcWrestler_c*>(args, 0);
@@ -236,6 +293,7 @@ void on_bo_execute_post(ModContext*, void* args, void*, void*) {
     if (!g_mirror) {
         cull_off(m);
     }
+    apply_push_scale(bo);
 }
 
 // The cull swap stays on while he is mirrored (J3D draws are queued, so restoring right after the draw
@@ -268,6 +326,50 @@ HookAction on_bo_draw_pre(ModContext*, void* args, void*, void*) {
 }
 
 void on_bo_draw_post(ModContext*, void*, void*, void*) {}
+
+// ---------------------------------------------------------------------------------------------
+// Alignment: the game places Linkle against Bo assuming he is NOT mirrored. After the game's
+// correctGraspPosAngle runs, reflect her position and facing across Bo's forward axis so she lines up
+// with his flipped body.
+// ---------------------------------------------------------------------------------------------
+
+bool g_graspLogged = false;
+
+void mirror_link_about_bo(daNpcWrestler_c* bo, daAlink_c* link) {
+    const int boYaw = bo->shape_angle.y;
+    const float ang = static_cast<float>(boYaw) * (3.14159265f / 32768.0f);
+    const float fx = std::sin(ang);  // Bo's forward direction on the ground plane
+    const float fz = std::cos(ang);
+    const float rx = fz;             // his right-hand direction
+    const float rz = -fx;
+
+    const float ox = link->current.pos.x - bo->current.pos.x;
+    const float oz = link->current.pos.z - bo->current.pos.z;
+    const float fwd = ox * fx + oz * fz;
+    const float lat = ox * rx + oz * rz;
+
+    // keep the distance in front of him, flip the sideways part
+    link->current.pos.x = bo->current.pos.x + fwd * fx - lat * rx;
+    link->current.pos.z = bo->current.pos.z + fwd * fz - lat * rz;
+
+    // reflect her facing across his facing: yaw' = 2 * boYaw - yaw
+    const s16 newYaw = static_cast<s16>(2 * boYaw - static_cast<int>(link->shape_angle.y));
+    link->shape_angle.y = newYaw;
+    link->current.angle.y = newYaw;
+}
+
+void on_grasp_post(ModContext*, void* args, void*, void*) {
+    auto* bo = mods::arg<daNpcWrestler_c*>(args, 0);
+    daAlink_c* link = g_link;
+    if (!is_bo(bo) || link == nullptr || !g_mirror || static_cast<uint32_t>(g_frame - g_linkFrame) > 3) {
+        return;
+    }
+    if (!g_graspLogged) {
+        g_graspLogged = true;
+        mods::log::info("linkle_mirror: grasp alignment hook is running");
+    }
+    mirror_link_about_bo(bo, link);
+}
 
 // ---------------------------------------------------------------------------------------------
 // Sumo rules: Bo only grabs and side-steps; Linkle can't slap
@@ -318,10 +420,12 @@ void on_sumou_wait_post(ModContext*, void* args, void*, void*) {
 
 // Linkle: swallow the slap button during a Bo match, and leave Bo open for a grab.
 void on_set_stick_data_post(ModContext*, void* args, void*, void*) {
+    auto* link = mods::arg<daAlink_c*>(args, 0);
+    g_link = link;
+    g_linkFrame = g_frame;
     if (!in_bo_match()) {
         return;
     }
-    auto* link = mods::arg<daAlink_c*>(args, 0);
     if (link->mProcID < daAlink_c::PROC_SUMOU_READY || link->mProcID > daAlink_c::PROC_SUMOU_SHIKO) {
         return;
     }
@@ -383,11 +487,14 @@ MOD_EXPORT ModResult mod_initialize(ModError* error) {
     {
         mods::log::info("linkle_mirror: could not hook sumouWait, Bo keeps his normal moves");
     }
+    if (mods::hook::add_post<WrestlerGrasp>(on_grasp_post) != MOD_OK) {
+        mods::log::info("linkle_mirror: could not hook correctGraspPosAngle, alignment is not corrected");
+    }
     if (mods::hook::add_post<LinkSetStickData>(on_set_stick_data_post) != MOD_OK) {
         mods::log::info("linkle_mirror: could not hook setStickData, Linkle's slap is not blocked");
     }
 
-    mods::log::info("linkle_mirror initialized (build marker: BO-MIRROR-7)");
+    mods::log::info("linkle_mirror initialized (build marker: BO-MIRROR-9)");
     return MOD_OK;
 }
 
