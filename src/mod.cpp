@@ -13,11 +13,11 @@
 // Rules for the match (Bo only grabs and side-steps):
 //   * Bo's slap (2) is turned into a grab (3) and his stand-still (4) into a side step (1). The game's
 //     own RNG still picks everything else.
-//   * The match never ends by ring-out (the arena size is made huge). Linkle's slap press (B) is never a
-//     slap: it triggers a FINISHER. The real ring size is restored for a few frames and she is placed just
-//     outside it, so the game plays its own win sequence for Bo.
+//   * The ring border is left alone (PLAY_OUT_OF_BOUNDS = false).
+//   * Linkle's B press is never a slap. It makes her wobble (the game's own sumo stagger), and Bo is forced
+//     to grab for a moment, right away if he is waiting or as soon as his current side step ends.
 //
-// Build marker in the log: BO-MIRROR-12
+// Build marker in the log: BO-MIRROR-16
 
 #include "mods/service.hpp"
 #include "mods/svc/config.h"
@@ -63,6 +63,8 @@ uint32_t g_lastBoFrame = 0xFFFFFF00u;
 bool g_announced = false;
 
 // Linkle, captured in the setStickData hook (she only counts while she is in a sumo proc).
+bool g_extentSaved = false;  // true while the real arena size is stored in g_origExtent
+float g_origExtent = 0.0f;
 daAlink_c* g_link = nullptr;
 uint32_t g_linkFrame = 0xFFFFFF00u;
 
@@ -225,8 +227,9 @@ void cull_off(J3DModel* m) {
 // Set both to 1.0 to turn this off.
 // ---------------------------------------------------------------------------------------------
 
-constexpr float BO_PUSH_SCALE = 1.5f;
-constexpr float LINK_PUSH_SCALE = 0.6f;
+constexpr float BO_PUSH_SCALE = 2.0f;
+constexpr float LINK_PUSH_SCALE = 0.4f;
+constexpr float OUTSIDE_BOOST = 1.6f;  // extra multiplier for both sides while outside the real ring
 
 bool g_prevValid = false;
 float g_prevBoX = 0.0f;
@@ -252,8 +255,18 @@ void apply_push_scale(daNpcWrestler_c* bo) {
         const float ux = dx / dist;
         const float uz = dz / dist;
         const float along = (bx - g_prevBoX) * ux + (bz - g_prevBoZ) * uz;
+        // Outside the real ring the floor slows them down (steps, rough ground): boost both sides there.
+        bool outside = false;
+        if (g_extentSaved) {
+            const float cx = bo->current.pos.x - bo->mArenaPos.x;
+            const float cz = bo->current.pos.z - bo->mArenaPos.z;
+            outside = std::sqrt(cx * cx + cz * cz) > g_origExtent;
+        }
         if (std::fabs(along) > 0.5f) {
-            const float k = along > 0.0f ? BO_PUSH_SCALE : LINK_PUSH_SCALE;
+            float k = along > 0.0f ? BO_PUSH_SCALE : LINK_PUSH_SCALE;
+            if (outside) {
+                k *= OUTSIDE_BOOST;
+            }
             const float extra = (k - 1.0f) * along;
             bo->current.pos.x += ux * extra;
             bo->current.pos.z += uz * extra;
@@ -273,73 +286,60 @@ void apply_push_scale(daNpcWrestler_c* bo) {
 // The real value is put back as soon as she leaves the sumo procs. Set to false to turn this off.
 // ---------------------------------------------------------------------------------------------
 
-constexpr bool PLAY_OUT_OF_BOUNDS = true;
+constexpr bool PLAY_OUT_OF_BOUNDS = false;  // ring border left alone (this also turns off the leash and outside boost)
 constexpr float HUGE_ARENA_EXTENT = 100000.0f;
-
-bool g_extentSaved = false;
-float g_origExtent = 0.0f;
-
-// Finisher (Linkle presses B): g_finishStart = frame of the press, g_finishPending = still has to place her.
-uint32_t g_finishStart = 0xFFFFFF00u;
-uint32_t g_finishReady = 0;  // no new finisher before this frame
-bool g_finishPending = false;
-
-void request_finisher() {
-    if (g_frame >= g_finishReady) {
-        g_finishStart = g_frame;
-        g_finishReady = g_frame + 180;
-        g_finishPending = true;
-    }
-}
 
 void apply_out_of_bounds(daNpcWrestler_c* bo) {
     if (!PLAY_OUT_OF_BOUNDS) {
         return;
     }
-    daAlink_c* link = g_link;
+    const daAlink_c* link = g_link;
     const bool inSumo = link != nullptr && static_cast<uint32_t>(g_frame - g_linkFrame) <= 3 &&
                         link->mProcID >= daAlink_c::PROC_SUMOU_READY &&
                         link->mProcID <= daAlink_c::PROC_SUMOU_SHIKO;
-    if (inSumo && !g_extentSaved) {
-        g_origExtent = bo->mArenaExtent;
-        g_extentSaved = true;
-    }
-
-    if (inSumo && static_cast<uint32_t>(g_frame - g_finishStart) < 6) {
-        // Finisher: the real ring size is back, and Linkle is placed just outside it.
-        bo->mArenaExtent = g_origExtent;
-        if (g_finishPending) {
-            g_finishPending = false;
-            float dx = link->current.pos.x - bo->mArenaPos.x;
-            float dz = link->current.pos.z - bo->mArenaPos.z;
-            float d = std::sqrt(dx * dx + dz * dz);
-            if (d < 1.0f) {  // she is at the exact center: push her away from Bo instead
-                dx = link->current.pos.x - bo->current.pos.x;
-                dz = link->current.pos.z - bo->current.pos.z;
-                d = std::sqrt(dx * dx + dz * dz);
-                if (d < 1.0f) {
-                    dx = 1.0f;
-                    dz = 0.0f;
-                    d = 1.0f;
-                }
-            }
-            const float r = g_origExtent * 1.5f + 100.0f;
-            const float nx = bo->mArenaPos.x + dx / d * r;
-            const float nz = bo->mArenaPos.z + dz / d * r;
-            link->current.pos.x = nx;
-            link->current.pos.z = nz;
-            link->old.pos.x = nx;
-            link->old.pos.z = nz;
-        }
-        return;
-    }
-
     if (inSumo) {
+        if (!g_extentSaved) {
+            g_origExtent = bo->mArenaExtent;
+            g_extentSaved = true;
+        }
         bo->mArenaExtent = HUGE_ARENA_EXTENT;
     } else if (g_extentSaved) {
         bo->mArenaExtent = g_origExtent;
         g_extentSaved = false;
     }
+}
+
+// ---------------------------------------------------------------------------------------------
+// Soft leash: far outside the ring the sumo stops working properly (they slow down and she can't break
+// free), probably because they leave the arena's event area. If the pair's midpoint gets farther from the
+// arena center than LEASH_FACTOR times the real ring size, both are eased back toward the center together.
+// ---------------------------------------------------------------------------------------------
+
+constexpr float LEASH_FACTOR = 1.8f;  // times the real ring size
+constexpr float LEASH_PULL = 0.25f;   // fraction of the overshoot corrected per frame
+
+void apply_leash(daNpcWrestler_c* bo) {
+    daAlink_c* link = g_link;
+    if (!PLAY_OUT_OF_BOUNDS || !g_extentSaved || link == nullptr ||
+        static_cast<uint32_t>(g_frame - g_linkFrame) > 3 || link->mProcID < daAlink_c::PROC_SUMOU_READY ||
+        link->mProcID > daAlink_c::PROC_SUMOU_SHIKO)
+    {
+        return;
+    }
+    const float mx = (bo->current.pos.x + link->current.pos.x) * 0.5f - bo->mArenaPos.x;
+    const float mz = (bo->current.pos.z + link->current.pos.z) * 0.5f - bo->mArenaPos.z;
+    const float d = std::sqrt(mx * mx + mz * mz);
+    const float limit = g_origExtent * LEASH_FACTOR;
+    if (d <= limit || d < 1.0f) {
+        return;
+    }
+    const float pull = (d - limit) * LEASH_PULL;
+    const float sx = -mx / d * pull;
+    const float sz = -mz / d * pull;
+    bo->current.pos.x += sx;
+    bo->current.pos.z += sz;
+    link->current.pos.x += sx;
+    link->current.pos.z += sz;
 }
 
 // Flip before his execute so his skeleton and animations are computed mirrored.
@@ -369,6 +369,7 @@ void on_bo_execute_post(ModContext*, void* args, void*, void*) {
         cull_off(m);
     }
     apply_push_scale(bo);
+    apply_leash(bo);
 }
 
 // The cull swap stays on while he is mirrored (J3D draws are queued, so restoring right after the draw
@@ -414,11 +415,16 @@ enum BoAction : int {
 };
 
 
+uint32_t g_forceGrabUntil = 0;  // frame until which Bo is forced to grab (after Linkle tries to slap)
+
 bool in_bo_match() {
     return static_cast<uint32_t>(g_frame - g_lastBoFrame) <= 3;
 }
 
 int constrain_bo_action(int a) {
+    if (g_frame < g_forceGrabUntil) {
+        return BO_GRAB;
+    }
     if (a == BO_SLAP) {
         return BO_GRAB;
     }
@@ -445,7 +451,53 @@ void on_sumou_wait_post(ModContext*, void* args, void*, void*) {
     }
 }
 
-// Linkle: swallow the slap button during a Bo match; the press triggers the finisher instead.
+// ---- start Linkle's own sumo stagger (the wobble) ----
+// The exact signature of daAlink_c::procSumouStaggerInit is not known, so try the possible forms.
+// Each branch is only compiled if that form exists. Returns 0 = no such function, else which form ran.
+template <class L>
+int start_link_stagger(L* l) {
+    if constexpr (requires { l->procSumouStaggerInit(); }) {
+        l->procSumouStaggerInit();
+        return 1;
+    } else if constexpr (requires { l->procSumouStaggerInit(0); }) {
+        l->procSumouStaggerInit(0);
+        return 2;
+    } else if constexpr (requires { l->procSumouStaggerInit(0, 0); }) {
+        l->procSumouStaggerInit(0, 0);
+        return 3;
+    } else if constexpr (requires { l->procSumouStaggerInit(0, 0, 0); }) {
+        l->procSumouStaggerInit(0, 0, 0);
+        return 4;
+    } else {
+        return 0;
+    }
+}
+
+template <class L>
+bool link_is_staggering(L* l) {
+    if constexpr (requires { L::PROC_SUMOU_STAGGER; }) {
+        return l->mProcID == L::PROC_SUMOU_STAGGER;
+    } else {
+        return false;
+    }
+}
+
+uint32_t g_staggerReady = 0;  // no new wobble before this frame
+
+void try_link_stagger(daAlink_c* link) {
+    if (g_frame < g_staggerReady || link_is_staggering(link)) {
+        return;
+    }
+    g_staggerReady = g_frame + 120;
+    const int r = start_link_stagger(link);
+    if (r == 0) {
+        mods::log::info("linkle_mirror: no procSumouStaggerInit found, Linkle can't wobble");
+    } else {
+        mods::log::info("linkle_mirror: Linkle wobble started");
+    }
+}
+
+// Linkle: swallow the slap button during a Bo match; and leave Bo open for a grab.
 void on_set_stick_data_post(ModContext*, void* args, void*, void*) {
     auto* link = mods::arg<daAlink_c*>(args, 0);
     g_link = link;
@@ -459,7 +511,8 @@ void on_set_stick_data_post(ModContext*, void* args, void*, void*) {
     if (link->mItemTrigger & daAlink_c::BTN_B) {
         link->mItemTrigger = static_cast<decltype(link->mItemTrigger)>(
             link->mItemTrigger & ~static_cast<int>(daAlink_c::BTN_B));
-        request_finisher();
+        try_link_stagger(link);
+        g_forceGrabUntil = g_frame + 90;
     }
     if (link->mItemButton & daAlink_c::BTN_B) {
         link->mItemButton = static_cast<decltype(link->mItemButton)>(
@@ -518,7 +571,7 @@ MOD_EXPORT ModResult mod_initialize(ModError* error) {
         mods::log::info("linkle_mirror: could not hook setStickData, Linkle's slap is not blocked");
     }
 
-    mods::log::info("linkle_mirror initialized (build marker: BO-MIRROR-12)");
+    mods::log::info("linkle_mirror initialized (build marker: BO-MIRROR-16)");
     return MOD_OK;
 }
 
