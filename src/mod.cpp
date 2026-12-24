@@ -13,10 +13,11 @@
 // Rules for the match (Bo only grabs and side-steps):
 //   * Bo's slap (2) is turned into a grab (3) and his stand-still (4) into a side step (1). The game's
 //     own RNG still picks everything else.
-//   * Linkle's slap press (B) is blocked. When she tries it, Bo is forced to grab: right away if he is waiting, or as soon as
-//     his current side step ends (the window below is long enough to outlast one).
+//   * The match never ends by ring-out (the arena size is made huge). Linkle's slap press (B) is never a
+//     slap: it triggers a FINISHER. The real ring size is restored for a few frames and she is placed just
+//     outside it, so the game plays its own win sequence for Bo.
 //
-// Build marker in the log: BO-MIRROR-9
+// Build marker in the log: BO-MIRROR-12
 
 #include "mods/service.hpp"
 #include "mods/svc/config.h"
@@ -42,8 +43,6 @@ DEFINE_HOOK(&daNpcWrestler_c::Draw, WrestlerDraw);
 // sumouWait is declared `inline` in the header, so it can't be named in C++ from a mod; hook by symbol.
 DEFINE_HOOK_SYMBOL("daNpcWrestler_c::sumouWait", bool(daNpcWrestler_c*, void*), WrestlerSumouWait);
 DEFINE_HOOK(&daAlink_c::setStickData, LinkSetStickData);
-// correctGraspPosAngle is also declared `inline`, so hook it by symbol too.
-DEFINE_HOOK_SYMBOL("daNpcWrestler_c::correctGraspPosAngle", void(daNpcWrestler_c*, bool), WrestlerGrasp);
 
 namespace {
 
@@ -268,6 +267,81 @@ void apply_push_scale(daNpcWrestler_c* bo) {
     g_prevValid = true;
 }
 
+// ---------------------------------------------------------------------------------------------
+// Out of bounds: the ring-out checks compare positions against the arena size (mArenaExtent). While
+// Linkle is in a sumo proc during a Bo match, make that size huge so nobody is ever "out of the ring".
+// The real value is put back as soon as she leaves the sumo procs. Set to false to turn this off.
+// ---------------------------------------------------------------------------------------------
+
+constexpr bool PLAY_OUT_OF_BOUNDS = true;
+constexpr float HUGE_ARENA_EXTENT = 100000.0f;
+
+bool g_extentSaved = false;
+float g_origExtent = 0.0f;
+
+// Finisher (Linkle presses B): g_finishStart = frame of the press, g_finishPending = still has to place her.
+uint32_t g_finishStart = 0xFFFFFF00u;
+uint32_t g_finishReady = 0;  // no new finisher before this frame
+bool g_finishPending = false;
+
+void request_finisher() {
+    if (g_frame >= g_finishReady) {
+        g_finishStart = g_frame;
+        g_finishReady = g_frame + 180;
+        g_finishPending = true;
+    }
+}
+
+void apply_out_of_bounds(daNpcWrestler_c* bo) {
+    if (!PLAY_OUT_OF_BOUNDS) {
+        return;
+    }
+    daAlink_c* link = g_link;
+    const bool inSumo = link != nullptr && static_cast<uint32_t>(g_frame - g_linkFrame) <= 3 &&
+                        link->mProcID >= daAlink_c::PROC_SUMOU_READY &&
+                        link->mProcID <= daAlink_c::PROC_SUMOU_SHIKO;
+    if (inSumo && !g_extentSaved) {
+        g_origExtent = bo->mArenaExtent;
+        g_extentSaved = true;
+    }
+
+    if (inSumo && static_cast<uint32_t>(g_frame - g_finishStart) < 6) {
+        // Finisher: the real ring size is back, and Linkle is placed just outside it.
+        bo->mArenaExtent = g_origExtent;
+        if (g_finishPending) {
+            g_finishPending = false;
+            float dx = link->current.pos.x - bo->mArenaPos.x;
+            float dz = link->current.pos.z - bo->mArenaPos.z;
+            float d = std::sqrt(dx * dx + dz * dz);
+            if (d < 1.0f) {  // she is at the exact center: push her away from Bo instead
+                dx = link->current.pos.x - bo->current.pos.x;
+                dz = link->current.pos.z - bo->current.pos.z;
+                d = std::sqrt(dx * dx + dz * dz);
+                if (d < 1.0f) {
+                    dx = 1.0f;
+                    dz = 0.0f;
+                    d = 1.0f;
+                }
+            }
+            const float r = g_origExtent * 1.5f + 100.0f;
+            const float nx = bo->mArenaPos.x + dx / d * r;
+            const float nz = bo->mArenaPos.z + dz / d * r;
+            link->current.pos.x = nx;
+            link->current.pos.z = nz;
+            link->old.pos.x = nx;
+            link->old.pos.z = nz;
+        }
+        return;
+    }
+
+    if (inSumo) {
+        bo->mArenaExtent = HUGE_ARENA_EXTENT;
+    } else if (g_extentSaved) {
+        bo->mArenaExtent = g_origExtent;
+        g_extentSaved = false;
+    }
+}
+
 // Flip before his execute so his skeleton and animations are computed mirrored.
 HookAction on_bo_execute_pre(ModContext*, void* args, void*, void*) {
     auto* bo = mods::arg<daNpcWrestler_c*>(args, 0);
@@ -276,6 +350,7 @@ HookAction on_bo_execute_pre(ModContext*, void* args, void*, void*) {
     }
     g_lastBo = bo;
     g_lastBoFrame = g_frame;
+    apply_out_of_bounds(bo);
     if (g_mirror) {
         flip_axis(bo_model(bo), true, g_axis);
     }
@@ -328,50 +403,6 @@ HookAction on_bo_draw_pre(ModContext*, void* args, void*, void*) {
 void on_bo_draw_post(ModContext*, void*, void*, void*) {}
 
 // ---------------------------------------------------------------------------------------------
-// Alignment: the game places Linkle against Bo assuming he is NOT mirrored. After the game's
-// correctGraspPosAngle runs, reflect her position and facing across Bo's forward axis so she lines up
-// with his flipped body.
-// ---------------------------------------------------------------------------------------------
-
-bool g_graspLogged = false;
-
-void mirror_link_about_bo(daNpcWrestler_c* bo, daAlink_c* link) {
-    const int boYaw = bo->shape_angle.y;
-    const float ang = static_cast<float>(boYaw) * (3.14159265f / 32768.0f);
-    const float fx = std::sin(ang);  // Bo's forward direction on the ground plane
-    const float fz = std::cos(ang);
-    const float rx = fz;             // his right-hand direction
-    const float rz = -fx;
-
-    const float ox = link->current.pos.x - bo->current.pos.x;
-    const float oz = link->current.pos.z - bo->current.pos.z;
-    const float fwd = ox * fx + oz * fz;
-    const float lat = ox * rx + oz * rz;
-
-    // keep the distance in front of him, flip the sideways part
-    link->current.pos.x = bo->current.pos.x + fwd * fx - lat * rx;
-    link->current.pos.z = bo->current.pos.z + fwd * fz - lat * rz;
-
-    // reflect her facing across his facing: yaw' = 2 * boYaw - yaw
-    const s16 newYaw = static_cast<s16>(2 * boYaw - static_cast<int>(link->shape_angle.y));
-    link->shape_angle.y = newYaw;
-    link->current.angle.y = newYaw;
-}
-
-void on_grasp_post(ModContext*, void* args, void*, void*) {
-    auto* bo = mods::arg<daNpcWrestler_c*>(args, 0);
-    daAlink_c* link = g_link;
-    if (!is_bo(bo) || link == nullptr || !g_mirror || static_cast<uint32_t>(g_frame - g_linkFrame) > 3) {
-        return;
-    }
-    if (!g_graspLogged) {
-        g_graspLogged = true;
-        mods::log::info("linkle_mirror: grasp alignment hook is running");
-    }
-    mirror_link_about_bo(bo, link);
-}
-
-// ---------------------------------------------------------------------------------------------
 // Sumo rules: Bo only grabs and side-steps; Linkle can't slap
 // ---------------------------------------------------------------------------------------------
 
@@ -382,16 +413,12 @@ enum BoAction : int {
     BO_STAND = 4,
 };
 
-uint32_t g_forceGrabUntil = 0;  // frame until which Bo is forced to grab (after Linkle tries to slap)
 
 bool in_bo_match() {
     return static_cast<uint32_t>(g_frame - g_lastBoFrame) <= 3;
 }
 
 int constrain_bo_action(int a) {
-    if (g_frame < g_forceGrabUntil) {
-        return BO_GRAB;
-    }
     if (a == BO_SLAP) {
         return BO_GRAB;
     }
@@ -418,7 +445,7 @@ void on_sumou_wait_post(ModContext*, void* args, void*, void*) {
     }
 }
 
-// Linkle: swallow the slap button during a Bo match, and leave Bo open for a grab.
+// Linkle: swallow the slap button during a Bo match; the press triggers the finisher instead.
 void on_set_stick_data_post(ModContext*, void* args, void*, void*) {
     auto* link = mods::arg<daAlink_c*>(args, 0);
     g_link = link;
@@ -432,7 +459,7 @@ void on_set_stick_data_post(ModContext*, void* args, void*, void*) {
     if (link->mItemTrigger & daAlink_c::BTN_B) {
         link->mItemTrigger = static_cast<decltype(link->mItemTrigger)>(
             link->mItemTrigger & ~static_cast<int>(daAlink_c::BTN_B));
-        g_forceGrabUntil = g_frame + 150;
+        request_finisher();
     }
     if (link->mItemButton & daAlink_c::BTN_B) {
         link->mItemButton = static_cast<decltype(link->mItemButton)>(
@@ -487,14 +514,11 @@ MOD_EXPORT ModResult mod_initialize(ModError* error) {
     {
         mods::log::info("linkle_mirror: could not hook sumouWait, Bo keeps his normal moves");
     }
-    if (mods::hook::add_post<WrestlerGrasp>(on_grasp_post) != MOD_OK) {
-        mods::log::info("linkle_mirror: could not hook correctGraspPosAngle, alignment is not corrected");
-    }
     if (mods::hook::add_post<LinkSetStickData>(on_set_stick_data_post) != MOD_OK) {
         mods::log::info("linkle_mirror: could not hook setStickData, Linkle's slap is not blocked");
     }
 
-    mods::log::info("linkle_mirror initialized (build marker: BO-MIRROR-9)");
+    mods::log::info("linkle_mirror initialized (build marker: BO-MIRROR-12)");
     return MOD_OK;
 }
 
