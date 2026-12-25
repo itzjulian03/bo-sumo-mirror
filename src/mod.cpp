@@ -10,6 +10,8 @@
 // Culling: swapped on his materials, and the materials' display lists are rebuilt (that rebuild is what
 // makes the swap actually take effect). Flip axis is X.
 //
+// PLAY_AS_BO (below) lets you play Bo instead of Linkle; Linkle is then AI-controlled.
+//
 // Rules for the match (Bo only grabs and side-steps):
 //   * Bo's slap (2) is turned into a grab (3) and his stand-still (4) into a side step (1). The game's
 //     own RNG still picks everything else.
@@ -17,7 +19,7 @@
 //   * Linkle's B press is never a slap. It makes her wobble (the game's own sumo stagger), and Bo is forced
 //     to grab for a moment, right away if he is waiting or as soon as his current side step ends.
 //
-// Build marker in the log: BO-MIRROR-16
+// Build marker in the log: BO-MIRROR-19
 
 #include "mods/service.hpp"
 #include "mods/svc/config.h"
@@ -26,7 +28,9 @@
 
 #include "d/actor/d_a_npc_wrestler.h"
 #include "d/actor/d_a_alink.h"
+#include "d/d_camera.h"
 #include "d/d_com_inf_game.h"
+#include "m_Do/m_Do_controller_pad.h"
 
 #include <cmath>
 #include <cstdint>
@@ -43,6 +47,8 @@ DEFINE_HOOK(&daNpcWrestler_c::Draw, WrestlerDraw);
 // sumouWait is declared `inline` in the header, so it can't be named in C++ from a mod; hook by symbol.
 DEFINE_HOOK_SYMBOL("daNpcWrestler_c::sumouWait", bool(daNpcWrestler_c*, void*), WrestlerSumouWait);
 DEFINE_HOOK(&daAlink_c::setStickData, LinkSetStickData);
+// The game's camera update; we adjust the finished camera view right after it runs.
+DEFINE_HOOK_SYMBOL("fopCam_Execute", int(camera_class*), CamExecute);
 
 namespace {
 
@@ -50,6 +56,11 @@ ConfigVarHandle g_varMirror = 0;    // true = mirror Bo
 ConfigVarHandle g_varCull = 0;      // true = swap culling while he is mirrored
 ConfigVarHandle g_varAxis = 0;      // axis flipped on his model: 0 = X, 1 = Y, 2 = Z
 ConfigVarHandle g_varCullNone = 0;  // true = culling OFF instead of swapped (test option)
+
+// true  = YOU play Bo with the pad (A grab, B slap, Y/Z stand still, stick or D-pad left/right = side step)
+//         and Linkle is AI-controlled.
+// false = normal game: you play Linkle and Bo is AI-controlled.
+constexpr bool PLAY_AS_BO = true;
 
 bool g_mirror = true;
 bool g_swapCull = true;
@@ -421,7 +432,116 @@ bool in_bo_match() {
     return static_cast<uint32_t>(g_frame - g_lastBoFrame) <= 3;
 }
 
+// ---- playing as Bo: the real pad picks Bo's next action ----
+// A / B / Y / Z are buffered for a few frames (so a press made while he is busy still counts), and the
+// side step lasts only while the stick or D-pad is held. With nothing pressed Bo stands still.
+constexpr uint32_t BO_INPUT_BUFFER = 12;  // frames a button press stays valid
+
+int g_boPressAction = BO_STAND;
+uint32_t g_boPressUntil = 0;
+uint32_t g_boWalkUntil = 0;
+
+void poll_bo_pad() {
+    const f32 stickX = mDoCPd_c::getStickX(PAD_1);
+    if (mDoCPd_c::getTrigA(PAD_1)) {
+        g_boPressAction = BO_GRAB;
+        g_boPressUntil = g_frame + BO_INPUT_BUFFER;
+    } else if (mDoCPd_c::getTrigB(PAD_1)) {
+        g_boPressAction = BO_SLAP;
+        g_boPressUntil = g_frame + BO_INPUT_BUFFER;
+    } else if (mDoCPd_c::getTrigY(PAD_1) || mDoCPd_c::getTrigZ(PAD_1)) {
+        g_boPressAction = BO_STAND;
+        g_boPressUntil = g_frame + BO_INPUT_BUFFER;
+    }
+    if (mDoCPd_c::getHoldLeft(PAD_1) || mDoCPd_c::getHoldRight(PAD_1) || stickX > 0.5f || stickX < -0.5f) {
+        g_boWalkUntil = g_frame + 3;
+    }
+}
+
+int bo_pad_action() {
+    if (g_frame < g_boPressUntil) {
+        return g_boPressAction;
+    }
+    if (g_frame < g_boWalkUntil) {
+        return BO_WALK;
+    }
+    return BO_STAND;
+}
+
+// ---- playing as Bo: Linkle is driven by a simple AI (no slaps) ----
+enum LinkIntent : int {
+    INTENT_IDLE,
+    INTENT_GRAB,  // mash A: grabs, and mashes through the grapple struggle
+    INTENT_STRAFE_L,
+    INTENT_STRAFE_R,
+};
+
+struct LinkAi {
+    int intent = INTENT_IDLE;
+    int framesLeft = 0;
+    uint32_t rng = 0x1234567u;
+
+    uint32_t next() {  // xorshift32; kept separate from the game's RNG
+        rng ^= rng << 13;
+        rng ^= rng >> 17;
+        rng ^= rng << 5;
+        return rng;
+    }
+};
+LinkAi g_ai;
+
+void pick_intent() {
+    const uint32_t r = g_ai.next() % 100;
+    if (r < 15) {
+        g_ai.intent = INTENT_IDLE;
+    } else if (r < 60) {
+        g_ai.intent = INTENT_GRAB;
+    } else if (r < 80) {
+        g_ai.intent = INTENT_STRAFE_L;
+    } else {
+        g_ai.intent = INTENT_STRAFE_R;
+    }
+    g_ai.framesLeft = 40 + static_cast<int>(g_ai.next() % 60);  // 40..99 frames
+}
+
+void run_link_ai(daAlink_c* link) {
+    if (--g_ai.framesLeft <= 0) {
+        pick_intent();
+    }
+
+    // Throw away what the real pad just wrote (the pad drives Bo now).
+    link->mItemTrigger = 0;
+    link->mItemButton = 0;
+    link->mStickValue = 0.0f;
+    link->mMoveValue = 0.0f;
+    link->mStickAngle = 0;
+
+    switch (g_ai.intent) {
+        case INTENT_GRAB:
+            if (g_frame % 6 == 0) {
+                link->mItemTrigger |= (daAlink_c::daAlink_ITEM_BTN)daAlink_c::BTN_A;
+            }
+            break;
+        case INTENT_STRAFE_L:
+            link->mStickValue = link->mMoveValue = 1.0f;
+            link->mStickAngle = (s16)0x4000;
+            break;
+        case INTENT_STRAFE_R:
+            link->mStickValue = link->mMoveValue = 1.0f;
+            link->mStickAngle = (s16)-0x4000;
+            break;
+        default:
+            break;
+    }
+
+    link->mMoveAngle =
+        link->mStickAngle + dCam_getControledAngleY(dComIfGp_getCamera(link->field_0x317c));
+}
+
 int constrain_bo_action(int a) {
+    if (PLAY_AS_BO) {
+        return bo_pad_action();
+    }
     if (g_frame < g_forceGrabUntil) {
         return BO_GRAB;
     }
@@ -505,6 +625,12 @@ void on_set_stick_data_post(ModContext*, void* args, void*, void*) {
     if (!in_bo_match()) {
         return;
     }
+    if (PLAY_AS_BO) {
+        if (link->mProcID >= daAlink_c::PROC_SUMOU_READY && link->mProcID <= daAlink_c::PROC_SUMOU_SHIKO) {
+            run_link_ai(link);
+        }
+        return;
+    }
     if (link->mProcID < daAlink_c::PROC_SUMOU_READY || link->mProcID > daAlink_c::PROC_SUMOU_SHIKO) {
         return;
     }
@@ -517,6 +643,152 @@ void on_set_stick_data_post(ModContext*, void* args, void*, void*) {
     if (link->mItemButton & daAlink_c::BTN_B) {
         link->mItemButton = static_cast<decltype(link->mItemButton)>(
             link->mItemButton & ~static_cast<int>(daAlink_c::BTN_B));
+    }
+}
+
+// ---------------------------------------------------------------------------------------------
+// Follow camera: during the sumo match the camera keeps a fixed place RELATIVE to the two fighters
+// (their midpoint, turned by the direction from Bo to Linkle). So it stays on their side while they
+// sidestep, grab, and turn around the ring. The right stick changes that place instead of the world
+// position: stick left/right orbits around them, up/down zooms.
+// ---------------------------------------------------------------------------------------------
+
+constexpr bool FOLLOW_CAMERA = true;
+constexpr float CAM_START_ANGLE = 1.5707963f;  // 90 degrees = straight out to their side
+constexpr float CAM_START_DIST = 520.0f;
+constexpr float CAM_HEIGHT = 170.0f;     // camera height above the fighters
+constexpr float CAM_LOOK_HEIGHT = 100.0f;  // aim point height above the fighters' midpoint
+constexpr float CAM_ORBIT_SPEED = 0.04f;   // radians per frame at full stick
+constexpr float CAM_ZOOM_SPEED = 8.0f;
+
+struct FollowCam {
+    bool active = false;
+    float theta = CAM_START_ANGLE;  // angle around the pair, relative to the Bo-to-Linkle direction
+    float dist = CAM_START_DIST;
+    float dirX = 0.0f;              // smoothed Bo-to-Linkle direction
+    float dirZ = 1.0f;
+    float eyeX = 0.0f;
+    float eyeY = 0.0f;
+    float eyeZ = 0.0f;
+};
+FollowCam g_cam;
+bool g_camLogged = false;
+
+// The right-stick function names are not known for sure, so only use them if they exist.
+template <class P>
+float sub_stick_x() {
+    if constexpr (requires { P::getSubStickX(PAD_1); }) {
+        return P::getSubStickX(PAD_1);
+    } else {
+        return 0.0f;
+    }
+}
+
+template <class P>
+float sub_stick_y() {
+    if constexpr (requires { P::getSubStickY(PAD_1); }) {
+        return P::getSubStickY(PAD_1);
+    } else {
+        return 0.0f;
+    }
+}
+
+template <class C>
+bool set_camera_view(C* c, float ex, float ey, float ez, float cx, float cy, float cz) {
+    if constexpr (requires { c->lookat.eye.x; c->lookat.center.x; }) {
+        c->lookat.eye.x = ex;
+        c->lookat.eye.y = ey;
+        c->lookat.eye.z = ez;
+        c->lookat.center.x = cx;
+        c->lookat.center.y = cy;
+        c->lookat.center.z = cz;
+        return true;
+    } else {
+        return false;
+    }
+}
+
+void on_cam_post(ModContext*, void* args, void*, void*) {
+    if (!FOLLOW_CAMERA) {
+        return;
+    }
+    auto* cam = mods::arg<camera_class*>(args, 0);
+    daAlink_c* link = g_link;
+    daNpcWrestler_c* bo = g_lastBo;
+    const bool live = cam != nullptr && link != nullptr && bo != nullptr &&
+                      static_cast<uint32_t>(g_frame - g_linkFrame) <= 3 &&
+                      static_cast<uint32_t>(g_frame - g_lastBoFrame) <= 3 &&
+                      link->mProcID >= daAlink_c::PROC_SUMOU_READY &&
+                      link->mProcID <= daAlink_c::PROC_SUMOU_SHIKO;
+    if (!live) {
+        g_cam.active = false;
+        return;
+    }
+
+    const float bx = bo->current.pos.x;
+    const float bz = bo->current.pos.z;
+    const float lx = link->current.pos.x;
+    const float lz = link->current.pos.z;
+    const float dx = lx - bx;
+    const float dz = lz - bz;
+    const float d = std::sqrt(dx * dx + dz * dz);
+
+    const bool first = !g_cam.active;
+    if (first) {
+        g_cam.active = true;
+        g_cam.theta = CAM_START_ANGLE;
+        g_cam.dist = CAM_START_DIST;
+        if (d > 1.0f) {
+            g_cam.dirX = dx / d;
+            g_cam.dirZ = dz / d;
+        }
+    } else if (d > 1.0f) {
+        // smooth the pair's direction so a quick turn doesn't whip the camera around
+        g_cam.dirX += (dx / d - g_cam.dirX) * 0.15f;
+        g_cam.dirZ += (dz / d - g_cam.dirZ) * 0.15f;
+        const float n = std::sqrt(g_cam.dirX * g_cam.dirX + g_cam.dirZ * g_cam.dirZ);
+        if (n > 0.001f) {
+            g_cam.dirX /= n;
+            g_cam.dirZ /= n;
+        }
+    }
+
+    // right stick: left/right orbits around them, up/down zooms (changes the placement, not the world position)
+    g_cam.theta += sub_stick_x<mDoCPd_c>() * CAM_ORBIT_SPEED;
+    g_cam.dist -= sub_stick_y<mDoCPd_c>() * CAM_ZOOM_SPEED;
+    if (g_cam.dist < 250.0f) {
+        g_cam.dist = 250.0f;
+    } else if (g_cam.dist > 1500.0f) {
+        g_cam.dist = 1500.0f;
+    }
+
+    const float cx = (bx + lx) * 0.5f;
+    const float cz = (bz + lz) * 0.5f;
+    const float cy = (bo->current.pos.y + link->current.pos.y) * 0.5f;
+
+    const float ang = std::atan2(g_cam.dirX, g_cam.dirZ) + g_cam.theta;
+    const float tx = cx + std::sin(ang) * g_cam.dist;
+    const float tz = cz + std::cos(ang) * g_cam.dist;
+    const float ty = cy + CAM_HEIGHT;
+
+    if (first) {
+        g_cam.eyeX = tx;
+        g_cam.eyeY = ty;
+        g_cam.eyeZ = tz;
+    } else {
+        g_cam.eyeX += (tx - g_cam.eyeX) * 0.25f;
+        g_cam.eyeY += (ty - g_cam.eyeY) * 0.25f;
+        g_cam.eyeZ += (tz - g_cam.eyeZ) * 0.25f;
+    }
+
+    const bool ok = set_camera_view(cam, g_cam.eyeX, g_cam.eyeY, g_cam.eyeZ, cx, cy + CAM_LOOK_HEIGHT, cz);
+    if (!g_camLogged) {
+        g_camLogged = true;
+        if (ok) {
+            mods::log::info("linkle_mirror: follow camera is running");
+        } else {
+            mods::log::info("linkle_mirror: follow camera could not find the camera view fields");
+        }
     }
 }
 
@@ -567,17 +839,23 @@ MOD_EXPORT ModResult mod_initialize(ModError* error) {
     {
         mods::log::info("linkle_mirror: could not hook sumouWait, Bo keeps his normal moves");
     }
+    if (mods::hook::add_post<CamExecute>(on_cam_post) != MOD_OK) {
+        mods::log::info("linkle_mirror: could not hook the camera update, camera is unchanged");
+    }
     if (mods::hook::add_post<LinkSetStickData>(on_set_stick_data_post) != MOD_OK) {
         mods::log::info("linkle_mirror: could not hook setStickData, Linkle's slap is not blocked");
     }
 
-    mods::log::info("linkle_mirror initialized (build marker: BO-MIRROR-16)");
+    mods::log::info("linkle_mirror initialized (build marker: BO-MIRROR-19)");
     return MOD_OK;
 }
 
 MOD_EXPORT ModResult mod_update(ModError*) {
     ++g_frame;
     refresh_config();
+    if (PLAY_AS_BO) {
+        poll_bo_pad();
+    }
 
     return MOD_OK;
 }
