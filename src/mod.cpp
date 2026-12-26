@@ -16,10 +16,11 @@
 //   * Bo's slap (2) is turned into a grab (3) and his stand-still (4) into a side step (1). The game's
 //     own RNG still picks everything else.
 //   * The ring border is left alone (PLAY_OUT_OF_BOUNDS = false).
-//   * Linkle can slap. Whenever she does, Bo counters with a grab: right away if he is waiting, or as soon as
-//     his current side step ends (the window is long enough to outlast one).
+//   * Linkle's B button is set by LINK_B_MODE: 0 = a normal slap that Bo counters with a grab, 1 = B is a
+//     grab for her, 2 = B makes Bo slap instead, 3 = her slap goes through and Bo dodges or slaps back. Bo reacts right away if he is waiting, or as soon as his
+//     current side step ends.
 //
-// Build marker in the log: BO-MIRROR-26
+// Build marker in the log: BO-MIRROR-29
 
 #include "mods/service.hpp"
 #include "mods/svc/config.h"
@@ -426,7 +427,20 @@ enum BoAction : int {
 };
 
 
-uint32_t g_forceGrabUntil = 0;  // frame until which Bo is forced to grab (after Linkle tries to slap)
+// What Linkle's B button (her slap) does:
+//   0 = a normal slap, and Bo counters it with a grab
+//   1 = B becomes a GRAB for her (she can't slap)
+//   2 = B makes BO slap instead (she doesn't slap)
+//   3 = her slap goes through, and Bo REACTS to it:
+//         - if he is standing still, he sidesteps (dodges it)
+//         - if he is sidestepping, her slap is cancelled and he slaps as soon as he is free (to stun her)
+//       In this mode Bo also stands still sometimes (his stand-still is no longer turned into a sidestep).
+constexpr int LINK_B_MODE = 3;
+
+uint32_t g_forceGrabUntil = 0;  // frame until which Bo is forced to grab
+uint32_t g_forceSlapUntil = 0;  // frame until which Bo is forced to slap
+uint32_t g_forceWalkUntil = 0;  // frame until which Bo is forced to side step
+uint32_t g_boWaitFrame = 0xFFFFFF00u;  // last frame Bo was in his wait state
 
 bool in_bo_match() {
     return static_cast<uint32_t>(g_frame - g_lastBoFrame) <= 3;
@@ -542,13 +556,19 @@ int constrain_bo_action(int a) {
     if (PLAY_AS_BO) {
         return bo_pad_action();
     }
+    if (g_frame < g_forceSlapUntil) {
+        return BO_SLAP;
+    }
+    if (g_frame < g_forceWalkUntil) {
+        return BO_WALK;
+    }
     if (g_frame < g_forceGrabUntil) {
         return BO_GRAB;
     }
     if (a == BO_SLAP) {
         return BO_GRAB;
     }
-    if (a == BO_STAND) {
+    if (a == BO_STAND && LINK_B_MODE != 3) {
         return BO_WALK;
     }
     return a;
@@ -559,6 +579,7 @@ int constrain_bo_action(int a) {
 HookAction on_sumou_wait_pre(ModContext*, void* args, void*, void*) {
     auto* w = mods::arg<daNpcWrestler_c*>(args, 0);
     if (is_bo(w)) {
+        g_boWaitFrame = g_frame;
         w->mWrestlerAction = constrain_bo_action(w->mWrestlerAction);
     }
     return HOOK_CONTINUE;
@@ -588,9 +609,37 @@ void on_set_stick_data_post(ModContext*, void* args, void*, void*) {
     if (link->mProcID < daAlink_c::PROC_SUMOU_READY || link->mProcID > daAlink_c::PROC_SUMOU_SHIKO) {
         return;
     }
-    // Linkle's slap goes through untouched; Bo counters it with a grab.
     if (link->mItemTrigger & daAlink_c::BTN_B) {
-        g_forceGrabUntil = g_frame + 120;
+        if (LINK_B_MODE == 0) {
+            g_forceGrabUntil = g_frame + 120;  // her slap goes through; Bo counters with a grab
+        } else if (LINK_B_MODE == 3) {
+            // her slap goes through; Bo reacts to what he is doing right now
+            const bool boWaiting = static_cast<uint32_t>(g_frame - g_boWaitFrame) <= 2;
+            const int boAction = g_lastBo != nullptr ? g_lastBo->mWrestlerAction : 0;
+            if (boWaiting && boAction == BO_STAND) {
+                g_forceWalkUntil = g_frame + 45;  // standing still: dodge by side stepping
+            } else if (!boWaiting && boAction == BO_WALK) {
+                // mid side step: her slap is cancelled, and Bo slaps as soon as he is free
+                link->mItemTrigger = static_cast<decltype(link->mItemTrigger)>(
+                    link->mItemTrigger & ~static_cast<int>(daAlink_c::BTN_B));
+                link->mItemButton = static_cast<decltype(link->mItemButton)>(
+                    link->mItemButton & ~static_cast<int>(daAlink_c::BTN_B));
+                g_forceSlapUntil = g_frame + 90;
+            }
+        } else {
+            // her B never reaches the game as a slap
+            link->mItemTrigger = static_cast<decltype(link->mItemTrigger)>(
+                link->mItemTrigger & ~static_cast<int>(daAlink_c::BTN_B));
+            if (LINK_B_MODE == 1) {
+                link->mItemTrigger |= (daAlink_c::daAlink_ITEM_BTN)daAlink_c::BTN_A;  // ...it is a grab
+            } else {
+                g_forceSlapUntil = g_frame + 60;  // ...Bo slaps instead
+            }
+        }
+    }
+    if (LINK_B_MODE != 0 && LINK_B_MODE != 3 && (link->mItemButton & daAlink_c::BTN_B)) {
+        link->mItemButton = static_cast<decltype(link->mItemButton)>(
+            link->mItemButton & ~static_cast<int>(daAlink_c::BTN_B));
     }
 }
 
@@ -794,7 +843,7 @@ MOD_EXPORT ModResult mod_initialize(ModError* error) {
         mods::log::info("linkle_mirror: could not hook setStickData, Linkle's slap is not blocked");
     }
 
-    mods::log::info("linkle_mirror initialized (build marker: BO-MIRROR-26)");
+    mods::log::info("linkle_mirror initialized (build marker: BO-MIRROR-29)");
     return MOD_OK;
 }
 
