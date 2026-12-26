@@ -16,10 +16,10 @@
 //   * Bo's slap (2) is turned into a grab (3) and his stand-still (4) into a side step (1). The game's
 //     own RNG still picks everything else.
 //   * The ring border is left alone (PLAY_OUT_OF_BOUNDS = false).
-//   * Linkle's B press is never a slap. It makes her wobble (the game's own sumo stagger), and Bo is forced
-//     to grab for a moment, right away if he is waiting or as soon as his current side step ends.
+//   * Linkle can slap. Whenever she does, Bo counters with a grab: right away if he is waiting, or as soon as
+//     his current side step ends (the window is long enough to outlast one).
 //
-// Build marker in the log: BO-MIRROR-23
+// Build marker in the log: BO-MIRROR-26
 
 #include "mods/service.hpp"
 #include "mods/svc/config.h"
@@ -47,9 +47,6 @@ DEFINE_HOOK(&daNpcWrestler_c::Draw, WrestlerDraw);
 // sumouWait is declared `inline` in the header, so it can't be named in C++ from a mod; hook by symbol.
 DEFINE_HOOK_SYMBOL("daNpcWrestler_c::sumouWait", bool(daNpcWrestler_c*, void*), WrestlerSumouWait);
 DEFINE_HOOK(&daAlink_c::setStickData, LinkSetStickData);
-// Bo's win sequence (inline in the class, so hooked by symbol). Used to start the belly flop.
-DEFINE_HOOK_SYMBOL("daNpcWrestler_c::demoSumouWin", bool(daNpcWrestler_c*, void*), WrestlerDemoWin);
-DEFINE_HOOK_SYMBOL("daNpcWrestler_c::demoSumouWin2", bool(daNpcWrestler_c*, void*), WrestlerDemoWin2);
 // The game's camera update; we adjust the finished camera view right after it runs.
 DEFINE_HOOK_SYMBOL("fopCam_Execute", int(camera_class*), CamExecute);
 
@@ -241,8 +238,8 @@ void cull_off(J3DModel* m) {
 // Set both to 1.0 to turn this off.
 // ---------------------------------------------------------------------------------------------
 
-constexpr float BO_PUSH_SCALE = 2.0f;
-constexpr float LINK_PUSH_SCALE = 0.4f;
+constexpr float BO_PUSH_SCALE = 1.1f;
+constexpr float LINK_PUSH_SCALE = 0.3f;
 constexpr float OUTSIDE_BOOST = 1.6f;  // extra multiplier for both sides while outside the real ring
 
 bool g_prevValid = false;
@@ -356,217 +353,6 @@ void apply_leash(daNpcWrestler_c* bo) {
     link->current.pos.z += sz;
 }
 
-// ---------------------------------------------------------------------------------------------
-// Victory landing: after Bo wins, he jumps onto Linkle, crushes her, and STAYS on her. This is faked in
-// code: the whole actor is moved along an arc and tilted, and Linkle's body is squashed flat; nothing is
-// edited in the animations. Pick the style with FLOP_STYLE:
-//   0 = belly flop   (leaps forward and tips flat onto her)
-//   1 = plop         (a short drop straight down, flat on top of her)
-//   2 = cannonball   (a high jump, tucked in the air, landing on her upright)
-// ---------------------------------------------------------------------------------------------
-
-constexpr bool BELLY_FLOP = true;
-constexpr int FLOP_STYLE = 1;
-// How long he stays on her after the win scene ends (30 frames = 1 second). 0 = put back right away.
-// He is also put back as soon as a new match starts.
-constexpr uint32_t FLOP_HOLD_FRAMES = 900;
-
-// When the landing starts:
-//   0 = FLOP_WAIT_FRAMES after Bo's win sequence begins
-//   1 = when the game moves on to the second part of Bo's win (demoSumouWin2), which is probably where
-//       Linkle gets up. If that part never shows up, it starts FLOP_FALLBACK_FRAMES after the win began.
-constexpr int FLOP_TRIGGER = 1;
-constexpr uint32_t FLOP_WAIT_FRAMES = 30;
-constexpr uint32_t FLOP_FALLBACK_FRAMES = 150;
-constexpr uint32_t FLOP_WIN2_DELAY = 10;
-
-// Linkle gets crushed when he lands. If the game resets her scale every frame, nothing will show.
-constexpr bool CRUSH_LINKLE = true;
-constexpr float CRUSH_Y = 0.35f;   // her height after the crush (1.0 = normal)
-constexpr float CRUSH_XZ = 1.2f;   // her width after the crush
-constexpr uint32_t CRUSH_FRAMES = 8;
-
-struct FlopParams {
-    float jumpHeight;
-    float backoff;    // his feet land this far short of her
-    int finalPitch;   // tilt when landed (0x4000 = 90 degrees; if he tips backward, make it negative)
-    int airPitch;     // extra tilt while in the air (the tuck)
-    float restY;      // how high he rests, so he sits on her and not inside her
-    uint32_t jumpFrames;
-};
-
-constexpr FlopParams flop_params(int style) {
-    if (style == 1) {
-        return {60.0f, 60.0f, 0x4000, 0, 30.0f, 14};
-    }
-    if (style == 2) {
-        return {280.0f, 0.0f, 0, 0x3000, 10.0f, 32};
-    }
-    return {140.0f, 110.0f, 0x4000, 0, 25.0f, 24};
-}
-
-uint32_t g_winSeenFrame = 0xFFFFFF00u;  // last frame the game ran any part of Bo's win sequence
-uint32_t g_win2Frame = 0xFFFFFF00u;     // last frame it ran the second part
-uint32_t g_win2StartFrame = 0;          // when the second part last began (0 = never)
-bool g_flopActive = false;
-uint32_t g_flopStart = 0;
-uint32_t g_flopT0 = 0;  // frame the leap begins
-uint32_t g_flopHoldUntil = 0;
-float g_flopStartX = 0.0f;
-float g_flopStartY = 0.0f;
-float g_flopStartZ = 0.0f;
-s16 g_flopOrigPitch = 0;
-s16 g_flopOrigYaw = 0;
-float g_flopLinkX = 0.0f;
-float g_flopLinkZ = 0.0f;
-float g_linkOrigScaleX = 1.0f;
-float g_linkOrigScaleY = 1.0f;
-float g_linkOrigScaleZ = 1.0f;
-bool g_flopLogged = false;
-
-HookAction on_demo_win_pre(ModContext*, void* args, void*, void*) {
-    auto* w = mods::arg<daNpcWrestler_c*>(args, 0);
-    if (is_bo(w)) {
-        if (static_cast<uint32_t>(g_frame - g_winSeenFrame) > 3) {
-            mods::log::info("linkle_mirror: Bo's win sequence began");
-        }
-        g_winSeenFrame = g_frame;
-    }
-    return HOOK_CONTINUE;
-}
-
-HookAction on_demo_win2_pre(ModContext*, void* args, void*, void*) {
-    auto* w = mods::arg<daNpcWrestler_c*>(args, 0);
-    if (is_bo(w)) {
-        if (static_cast<uint32_t>(g_frame - g_win2Frame) > 3) {
-            g_win2StartFrame = g_frame;
-            mods::log::info("linkle_mirror: Bo's win sequence, part 2 began");
-        }
-        g_win2Frame = g_frame;
-        g_winSeenFrame = g_frame;
-    }
-    return HOOK_CONTINUE;
-}
-
-void restore_flop(daNpcWrestler_c* bo, bool linkFresh) {
-    bo->shape_angle.x = g_flopOrigPitch;
-    bo->shape_angle.y = g_flopOrigYaw;
-    bo->current.pos.x = g_flopStartX;
-    bo->current.pos.y = g_flopStartY;
-    bo->current.pos.z = g_flopStartZ;
-    if (CRUSH_LINKLE && linkFresh) {
-        g_link->scale.x = g_linkOrigScaleX;
-        g_link->scale.y = g_linkOrigScaleY;
-        g_link->scale.z = g_linkOrigScaleZ;
-    }
-    g_flopActive = false;
-    g_flopHoldUntil = 0;
-}
-
-void apply_flop(daNpcWrestler_c* bo) {
-    if (!BELLY_FLOP) {
-        return;
-    }
-    constexpr FlopParams P = flop_params(FLOP_STYLE);
-    const bool winning = static_cast<uint32_t>(g_frame - g_winSeenFrame) <= 3;
-    const bool linkFresh = g_link != nullptr && static_cast<uint32_t>(g_frame - g_linkFrame) <= 3;
-
-    if (!winning) {
-        if (!g_flopActive) {
-            return;
-        }
-        // a new match starting puts him back
-        if (linkFresh && g_link->mProcID == daAlink_c::PROC_SUMOU_READY) {
-            restore_flop(bo, linkFresh);
-            return;
-        }
-        if (g_flopHoldUntil == 0) {
-            g_flopHoldUntil = g_frame + FLOP_HOLD_FRAMES;
-        }
-        if (g_frame >= g_flopHoldUntil) {
-            restore_flop(bo, linkFresh);
-            return;
-        }
-        // otherwise keep him on her (fall through and keep the landed pose)
-    } else if (!g_flopActive) {
-        g_flopActive = true;
-        g_flopStart = g_frame;
-        g_flopT0 = g_frame + (FLOP_TRIGGER == 1 ? FLOP_FALLBACK_FRAMES : FLOP_WAIT_FRAMES);
-        g_flopHoldUntil = 0;
-        g_flopStartX = bo->current.pos.x;
-        g_flopStartY = bo->current.pos.y;
-        g_flopStartZ = bo->current.pos.z;
-        g_flopOrigPitch = bo->shape_angle.x;
-        g_flopOrigYaw = bo->shape_angle.y;
-        g_flopLinkX = g_flopStartX;
-        g_flopLinkZ = g_flopStartZ + 1.0f;
-        if (linkFresh) {
-            g_linkOrigScaleX = g_link->scale.x;
-            g_linkOrigScaleY = g_link->scale.y;
-            g_linkOrigScaleZ = g_link->scale.z;
-        }
-        if (!g_flopLogged) {
-            g_flopLogged = true;
-            mods::log::info("linkle_mirror: victory landing started");
-        }
-    }
-
-    // part 2 of Bo's win began: start the leap shortly after it
-    if (FLOP_TRIGGER == 1 && g_win2StartFrame != 0 && g_win2StartFrame >= g_flopStart &&
-        g_win2StartFrame + FLOP_WIN2_DELAY < g_flopT0)
-    {
-        g_flopT0 = g_win2StartFrame + FLOP_WIN2_DELAY;
-    }
-
-    // follow Linkle's position while we can still see her
-    if (linkFresh) {
-        g_flopLinkX = g_link->current.pos.x;
-        g_flopLinkZ = g_link->current.pos.z;
-    }
-
-    if (g_frame < g_flopT0) {
-        return;  // the game's own win and toss
-    }
-    const uint32_t t = g_frame - g_flopT0;
-
-    float dx = g_flopLinkX - g_flopStartX;
-    float dz = g_flopLinkZ - g_flopStartZ;
-    float d = std::sqrt(dx * dx + dz * dz);
-    if (d < 1.0f) {
-        dx = 0.0f;
-        dz = 1.0f;
-        d = 1.0f;
-    }
-    const float ux = dx / d;
-    const float uz = dz / d;
-    const float targetX = g_flopLinkX - ux * P.backoff;
-    const float targetZ = g_flopLinkZ - uz * P.backoff;
-
-    float u = static_cast<float>(t) / static_cast<float>(P.jumpFrames);
-    if (u > 1.0f) {
-        u = 1.0f;
-    }
-    const float ease = u * u * (3.0f - 2.0f * u);
-    const float arc = std::sin(3.14159265f * u);
-
-    bo->current.pos.x = g_flopStartX + (targetX - g_flopStartX) * ease;
-    bo->current.pos.z = g_flopStartZ + (targetZ - g_flopStartZ) * ease;
-    bo->current.pos.y = g_flopStartY + arc * P.jumpHeight + P.restY * ease;
-    bo->shape_angle.x = static_cast<s16>(static_cast<float>(P.finalPitch) * ease + static_cast<float>(P.airPitch) * arc);
-    bo->shape_angle.y = static_cast<s16>(std::atan2(ux, uz) * (32768.0f / 3.14159265f));
-
-    // he has landed: squash Linkle
-    if (CRUSH_LINKLE && linkFresh && t >= P.jumpFrames) {
-        float c = static_cast<float>(t - P.jumpFrames) / static_cast<float>(CRUSH_FRAMES);
-        if (c > 1.0f) {
-            c = 1.0f;
-        }
-        g_link->scale.y = g_linkOrigScaleY * (1.0f + (CRUSH_Y - 1.0f) * c);
-        g_link->scale.x = g_linkOrigScaleX * (1.0f + (CRUSH_XZ - 1.0f) * c);
-        g_link->scale.z = g_linkOrigScaleZ * (1.0f + (CRUSH_XZ - 1.0f) * c);
-    }
-}
-
 // Flip before his execute so his skeleton and animations are computed mirrored.
 HookAction on_bo_execute_pre(ModContext*, void* args, void*, void*) {
     auto* bo = mods::arg<daNpcWrestler_c*>(args, 0);
@@ -595,7 +381,6 @@ void on_bo_execute_post(ModContext*, void* args, void*, void*) {
     }
     apply_push_scale(bo);
     apply_leash(bo);
-    apply_flop(bo);
 }
 
 // The cull swap stays on while he is mirrored (J3D draws are queued, so restoring right after the draw
@@ -786,53 +571,7 @@ void on_sumou_wait_post(ModContext*, void* args, void*, void*) {
     }
 }
 
-// ---- start Linkle's own sumo stagger (the wobble) ----
-// The exact signature of daAlink_c::procSumouStaggerInit is not known, so try the possible forms.
-// Each branch is only compiled if that form exists. Returns 0 = no such function, else which form ran.
-template <class L>
-int start_link_stagger(L* l) {
-    if constexpr (requires { l->procSumouStaggerInit(); }) {
-        l->procSumouStaggerInit();
-        return 1;
-    } else if constexpr (requires { l->procSumouStaggerInit(0); }) {
-        l->procSumouStaggerInit(0);
-        return 2;
-    } else if constexpr (requires { l->procSumouStaggerInit(0, 0); }) {
-        l->procSumouStaggerInit(0, 0);
-        return 3;
-    } else if constexpr (requires { l->procSumouStaggerInit(0, 0, 0); }) {
-        l->procSumouStaggerInit(0, 0, 0);
-        return 4;
-    } else {
-        return 0;
-    }
-}
-
-template <class L>
-bool link_is_staggering(L* l) {
-    if constexpr (requires { L::PROC_SUMOU_STAGGER; }) {
-        return l->mProcID == L::PROC_SUMOU_STAGGER;
-    } else {
-        return false;
-    }
-}
-
-uint32_t g_staggerReady = 0;  // no new wobble before this frame
-
-void try_link_stagger(daAlink_c* link) {
-    if (g_frame < g_staggerReady || link_is_staggering(link)) {
-        return;
-    }
-    g_staggerReady = g_frame + 120;
-    const int r = start_link_stagger(link);
-    if (r == 0) {
-        mods::log::info("linkle_mirror: no procSumouStaggerInit found, Linkle can't wobble");
-    } else {
-        mods::log::info("linkle_mirror: Linkle wobble started");
-    }
-}
-
-// Linkle: swallow the slap button during a Bo match; and leave Bo open for a grab.
+// Linkle's slap: let it through, and make Bo counter it with a grab.
 void on_set_stick_data_post(ModContext*, void* args, void*, void*) {
     auto* link = mods::arg<daAlink_c*>(args, 0);
     g_link = link;
@@ -849,15 +588,9 @@ void on_set_stick_data_post(ModContext*, void* args, void*, void*) {
     if (link->mProcID < daAlink_c::PROC_SUMOU_READY || link->mProcID > daAlink_c::PROC_SUMOU_SHIKO) {
         return;
     }
+    // Linkle's slap goes through untouched; Bo counters it with a grab.
     if (link->mItemTrigger & daAlink_c::BTN_B) {
-        link->mItemTrigger = static_cast<decltype(link->mItemTrigger)>(
-            link->mItemTrigger & ~static_cast<int>(daAlink_c::BTN_B));
-        try_link_stagger(link);
-        g_forceGrabUntil = g_frame + 90;
-    }
-    if (link->mItemButton & daAlink_c::BTN_B) {
-        link->mItemButton = static_cast<decltype(link->mItemButton)>(
-            link->mItemButton & ~static_cast<int>(daAlink_c::BTN_B));
+        g_forceGrabUntil = g_frame + 120;
     }
 }
 
@@ -1054,11 +787,6 @@ MOD_EXPORT ModResult mod_initialize(ModError* error) {
     {
         mods::log::info("linkle_mirror: could not hook sumouWait, Bo keeps his normal moves");
     }
-    if (mods::hook::add_pre<WrestlerDemoWin>(on_demo_win_pre) != MOD_OK ||
-        mods::hook::add_pre<WrestlerDemoWin2>(on_demo_win2_pre) != MOD_OK)
-    {
-        mods::log::info("linkle_mirror: could not hook Bo's win sequence, no victory landing");
-    }
     if (mods::hook::add_post<CamExecute>(on_cam_post) != MOD_OK) {
         mods::log::info("linkle_mirror: could not hook the camera update, camera is unchanged");
     }
@@ -1066,7 +794,7 @@ MOD_EXPORT ModResult mod_initialize(ModError* error) {
         mods::log::info("linkle_mirror: could not hook setStickData, Linkle's slap is not blocked");
     }
 
-    mods::log::info("linkle_mirror initialized (build marker: BO-MIRROR-23)");
+    mods::log::info("linkle_mirror initialized (build marker: BO-MIRROR-26)");
     return MOD_OK;
 }
 
