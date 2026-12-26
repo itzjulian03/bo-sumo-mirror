@@ -19,8 +19,10 @@
 //   * Linkle's B button is set by LINK_B_MODE: 0 = a normal slap that Bo counters with a grab, 1 = B is a
 //     grab for her, 2 = B makes Bo slap instead, 3 = her slap goes through and Bo dodges or slaps back. Bo reacts right away if he is waiting, or as soon as his
 //     current side step ends.
+//   * After any slap Bo makes, he waits BO_STILL_AFTER_SLAP frames (so her reaction animation can play),
+//     then picks his next move: wait a bit more, side step, slap again, or grab.
 //
-// Build marker in the log: BO-MIRROR-29
+// Build marker in the log: BO-MIRROR-31
 
 #include "mods/service.hpp"
 #include "mods/svc/config.h"
@@ -240,7 +242,7 @@ void cull_off(J3DModel* m) {
 // ---------------------------------------------------------------------------------------------
 
 constexpr float BO_PUSH_SCALE = 1.1f;
-constexpr float LINK_PUSH_SCALE = 0.3f;
+constexpr float LINK_PUSH_SCALE = 0.1f;
 constexpr float OUTSIDE_BOOST = 1.6f;  // extra multiplier for both sides while outside the real ring
 
 bool g_prevValid = false;
@@ -440,7 +442,19 @@ constexpr int LINK_B_MODE = 3;
 uint32_t g_forceGrabUntil = 0;  // frame until which Bo is forced to grab
 uint32_t g_forceSlapUntil = 0;  // frame until which Bo is forced to slap
 uint32_t g_forceWalkUntil = 0;  // frame until which Bo is forced to side step
+uint32_t g_forceStillUntil = 0; // frame until which Bo is forced to stand still (after a slap)
+bool g_boSlapped = false;       // Bo has slapped and has not been back in his wait state yet
+// How long he waits after a slap so her reaction (punch_shock -> stagger) can play. 45 frames = 1.5 s
+// if the mod's frame counter runs at 30 per second; use 90 if it runs at 60 and the wait feels too short.
+constexpr uint32_t BO_STILL_AFTER_SLAP = 45;
 uint32_t g_boWaitFrame = 0xFFFFFF00u;  // last frame Bo was in his wait state
+
+// After the post-slap wait ends, Bo picks his next move: wait a bit more, side step, slap again, or grab.
+bool g_afterSlapPick = false;
+constexpr uint32_t BO_PICK_WAIT_MORE = 30;
+constexpr uint32_t BO_PICK_WALK = 45;
+constexpr uint32_t BO_PICK_SLAP = 60;
+constexpr uint32_t BO_PICK_GRAB = 60;
 
 bool in_bo_match() {
     return static_cast<uint32_t>(g_frame - g_lastBoFrame) <= 3;
@@ -556,7 +570,21 @@ int constrain_bo_action(int a) {
     if (PLAY_AS_BO) {
         return bo_pad_action();
     }
+    // The post-slap wait is over: pick what Bo does next (wait more / side step / slap again / grab).
+    if (g_afterSlapPick && g_frame >= g_forceStillUntil) {
+        g_afterSlapPick = false;
+        switch (g_ai.next() % 4) {
+            case 0: g_forceStillUntil = g_frame + BO_PICK_WAIT_MORE; break;
+            case 1: g_forceWalkUntil = g_frame + BO_PICK_WALK; break;
+            case 2: g_forceSlapUntil = g_frame + BO_PICK_SLAP; break;
+            default: g_forceGrabUntil = g_frame + BO_PICK_GRAB; break;
+        }
+    }
+    if (g_frame < g_forceStillUntil) {
+        return BO_STAND;
+    }
     if (g_frame < g_forceSlapUntil) {
+        g_boSlapped = true;
         return BO_SLAP;
     }
     if (g_frame < g_forceWalkUntil) {
@@ -579,7 +607,15 @@ int constrain_bo_action(int a) {
 HookAction on_sumou_wait_pre(ModContext*, void* args, void*, void*) {
     auto* w = mods::arg<daNpcWrestler_c*>(args, 0);
     if (is_bo(w)) {
+        // Back in his wait state after a slap: stand still so Linkle can play her reaction.
+        const bool entering = static_cast<uint32_t>(g_frame - g_boWaitFrame) > 2;
         g_boWaitFrame = g_frame;
+        if (entering && g_boSlapped) {
+            g_boSlapped = false;
+            g_forceStillUntil = g_frame + BO_STILL_AFTER_SLAP;
+            g_forceSlapUntil = 0;
+            g_afterSlapPick = true;
+        }
         w->mWrestlerAction = constrain_bo_action(w->mWrestlerAction);
     }
     return HOOK_CONTINUE;
@@ -843,7 +879,7 @@ MOD_EXPORT ModResult mod_initialize(ModError* error) {
         mods::log::info("linkle_mirror: could not hook setStickData, Linkle's slap is not blocked");
     }
 
-    mods::log::info("linkle_mirror initialized (build marker: BO-MIRROR-29)");
+    mods::log::info("linkle_mirror initialized (build marker: BO-MIRROR-31)");
     return MOD_OK;
 }
 
