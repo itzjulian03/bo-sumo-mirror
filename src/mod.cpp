@@ -22,7 +22,7 @@
 //   * After any slap Bo makes, he waits BO_STILL_AFTER_SLAP frames (so her reaction animation can play),
 //     then picks his next move: wait a bit more, side step, slap again, or grab.
 //
-// Build marker in the log: BO-MIRROR-31
+// Build marker in the log: BO-MIRROR-35
 
 #include "mods/service.hpp"
 #include "mods/svc/config.h"
@@ -242,7 +242,7 @@ void cull_off(J3DModel* m) {
 // ---------------------------------------------------------------------------------------------
 
 constexpr float BO_PUSH_SCALE = 1.1f;
-constexpr float LINK_PUSH_SCALE = 0.1f;
+constexpr float LINK_PUSH_SCALE = 0.4f;
 constexpr float OUTSIDE_BOOST = 1.6f;  // extra multiplier for both sides while outside the real ring
 
 bool g_prevValid = false;
@@ -439,6 +439,12 @@ enum BoAction : int {
 //       In this mode Bo also stands still sometimes (his stand-still is no longer turned into a sidestep).
 constexpr int LINK_B_MODE = 3;
 
+// Bo dodges almost every grab Linkle tries while she is standing still (LINK_B_MODE 3 only). Each such
+// grab press has this percent chance of being allowed to land; otherwise Bo side steps away. If she grabs
+// while she is side stepping, Bo always counters with a grab (original game behavior). Set to 100 to turn
+// the standing dodge off.
+constexpr uint32_t LINK_GRAB_LAND_PERCENT = 10;
+
 uint32_t g_forceGrabUntil = 0;  // frame until which Bo is forced to grab
 uint32_t g_forceSlapUntil = 0;  // frame until which Bo is forced to slap
 uint32_t g_forceWalkUntil = 0;  // frame until which Bo is forced to side step
@@ -574,16 +580,31 @@ int constrain_bo_action(int a) {
     if (g_afterSlapPick && g_frame >= g_forceStillUntil) {
         g_afterSlapPick = false;
         switch (g_ai.next() % 4) {
-            case 0: g_forceStillUntil = g_frame + BO_PICK_WAIT_MORE; break;
-            case 1: g_forceWalkUntil = g_frame + BO_PICK_WALK; break;
-            case 2: g_forceSlapUntil = g_frame + BO_PICK_SLAP; break;
-            default: g_forceGrabUntil = g_frame + BO_PICK_GRAB; break;
+            case 0:
+                g_forceStillUntil = g_frame + BO_PICK_WAIT_MORE;
+                mods::log::info("linkle_mirror: after-slap pick = WAIT MORE");
+                break;
+            case 1:
+                g_forceWalkUntil = g_frame + BO_PICK_WALK;
+                mods::log::info("linkle_mirror: after-slap pick = SIDE STEP");
+                break;
+            case 2:
+                g_forceSlapUntil = g_frame + BO_PICK_SLAP;
+                mods::log::info("linkle_mirror: after-slap pick = SLAP AGAIN");
+                break;
+            default:
+                g_forceGrabUntil = g_frame + BO_PICK_GRAB;
+                mods::log::info("linkle_mirror: after-slap pick = GRAB");
+                break;
         }
     }
     if (g_frame < g_forceStillUntil) {
         return BO_STAND;
     }
     if (g_frame < g_forceSlapUntil) {
+        if (!g_boSlapped) {
+            mods::log::info("linkle_mirror: Bo SLAP chosen");
+        }
         g_boSlapped = true;
         return BO_SLAP;
     }
@@ -610,6 +631,13 @@ HookAction on_sumou_wait_pre(ModContext*, void* args, void*, void*) {
         // Back in his wait state after a slap: stand still so Linkle can play her reaction.
         const bool entering = static_cast<uint32_t>(g_frame - g_boWaitFrame) > 2;
         g_boWaitFrame = g_frame;
+        if (entering) {
+            if (g_boSlapped) {
+                mods::log::info("linkle_mirror: Bo back in wait state AFTER a slap");
+            } else {
+                mods::log::info("linkle_mirror: Bo entered wait state");
+            }
+        }
         if (entering && g_boSlapped) {
             g_boSlapped = false;
             g_forceStillUntil = g_frame + BO_STILL_AFTER_SLAP;
@@ -654,6 +682,7 @@ void on_set_stick_data_post(ModContext*, void* args, void*, void*) {
             const int boAction = g_lastBo != nullptr ? g_lastBo->mWrestlerAction : 0;
             if (boWaiting && boAction == BO_STAND) {
                 g_forceWalkUntil = g_frame + 45;  // standing still: dodge by side stepping
+                mods::log::info("linkle_mirror: Linkle slapped, Bo standing -> he DODGES");
             } else if (!boWaiting && boAction == BO_WALK) {
                 // mid side step: her slap is cancelled, and Bo slaps as soon as he is free
                 link->mItemTrigger = static_cast<decltype(link->mItemTrigger)>(
@@ -661,6 +690,9 @@ void on_set_stick_data_post(ModContext*, void* args, void*, void*) {
                 link->mItemButton = static_cast<decltype(link->mItemButton)>(
                     link->mItemButton & ~static_cast<int>(daAlink_c::BTN_B));
                 g_forceSlapUntil = g_frame + 90;
+                mods::log::info("linkle_mirror: Linkle slapped, Bo side stepping -> slap cancelled, Bo will SLAP");
+            } else {
+                mods::log::info("linkle_mirror: Linkle slapped, Bo neither waiting-still nor side stepping");
             }
         } else {
             // her B never reaches the game as a slap
@@ -670,6 +702,25 @@ void on_set_stick_data_post(ModContext*, void* args, void*, void*) {
                 link->mItemTrigger |= (daAlink_c::daAlink_ITEM_BTN)daAlink_c::BTN_A;  // ...it is a grab
             } else {
                 g_forceSlapUntil = g_frame + 60;  // ...Bo slaps instead
+            }
+        }
+    }
+    if (LINK_B_MODE == 3 && (link->mItemTrigger & daAlink_c::BTN_A)) {
+        const bool boWaiting = static_cast<uint32_t>(g_frame - g_boWaitFrame) <= 2;
+        const int boAction = g_lastBo != nullptr ? g_lastBo->mWrestlerAction : 0;
+        // Not while Bo is grabbing or slapping (A is also how she mashes out of his grab).
+        if (boAction != BO_GRAB && boAction != BO_SLAP) {
+            if (link->checkSumouLeftMove() || link->checkSumouRightMove()) {
+                // She tries to grab while side stepping: like the original game, Bo counters with a grab.
+                g_forceGrabUntil = g_frame + 90;
+                mods::log::info("linkle_mirror: Linkle grab while side stepping -> Bo COUNTERS with a grab");
+            } else if ((g_ai.next() % 100) >= LINK_GRAB_LAND_PERCENT) {
+                if (boWaiting && boAction == BO_STAND) {
+                    g_forceWalkUntil = g_frame + 45;  // standing still: dodge by side stepping away
+                    mods::log::info("linkle_mirror: Linkle grab, Bo standing -> he DODGES");
+                }
+            } else {
+                mods::log::info("linkle_mirror: Linkle grab allowed to land");
             }
         }
     }
@@ -879,7 +930,7 @@ MOD_EXPORT ModResult mod_initialize(ModError* error) {
         mods::log::info("linkle_mirror: could not hook setStickData, Linkle's slap is not blocked");
     }
 
-    mods::log::info("linkle_mirror initialized (build marker: BO-MIRROR-31)");
+    mods::log::info("linkle_mirror initialized (build marker: BO-MIRROR-35)");
     return MOD_OK;
 }
 
