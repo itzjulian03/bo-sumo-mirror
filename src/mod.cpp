@@ -22,7 +22,7 @@
 //   * After any slap Bo makes, he waits BO_STILL_AFTER_SLAP frames (so her reaction animation can play),
 //     then picks his next move: wait a bit more, side step, slap again, or grab.
 //
-// Build marker in the log: BO-MIRROR-36
+// Build marker in the log: BO-MIRROR-37
 
 #include "mods/service.hpp"
 #include "mods/svc/config.h"
@@ -439,8 +439,10 @@ enum BoAction : int {
 //       In this mode Bo also stands still sometimes (his stand-still is no longer turned into a sidestep).
 constexpr int LINK_B_MODE = 3;
 
-// If Linkle grabs while she is side stepping, Bo always counters with a grab (original game behavior).
-// Her grabs while standing still are left alone (Bo does not dodge them).
+// If true: when Linkle grabs while she is side stepping, Bo is forced to counter with a grab.
+// If false: her grabs are handled entirely by the game (no forcing at all). Her grabs while standing
+// still are always left alone (Bo does not dodge them).
+constexpr bool LINK_SIDESTEP_COUNTER = false;
 
 uint32_t g_forceGrabUntil = 0;  // frame until which Bo is forced to grab
 uint32_t g_forceSlapUntil = 0;  // frame until which Bo is forced to slap
@@ -706,7 +708,7 @@ void on_set_stick_data_post(ModContext*, void* args, void*, void*) {
         const int boAction = g_lastBo != nullptr ? g_lastBo->mWrestlerAction : 0;
         // Not while Bo is grabbing or slapping (A is also how she mashes out of his grab).
         if (boAction != BO_GRAB && boAction != BO_SLAP) {
-            if (link->checkSumouLeftMove() || link->checkSumouRightMove()) {
+            if (LINK_SIDESTEP_COUNTER && (link->checkSumouLeftMove() || link->checkSumouRightMove())) {
                 // She tries to grab while side stepping: like the original game, Bo counters with a grab.
                 g_forceGrabUntil = g_frame + 90;
                 mods::log::info("linkle_mirror: Linkle grab while side stepping -> Bo COUNTERS with a grab");
@@ -920,7 +922,7 @@ MOD_EXPORT ModResult mod_initialize(ModError* error) {
         mods::log::info("linkle_mirror: could not hook setStickData, Linkle's slap is not blocked");
     }
 
-    mods::log::info("linkle_mirror initialized (build marker: BO-MIRROR-36)");
+    mods::log::info("linkle_mirror initialized (build marker: BO-MIRROR-37)");
     return MOD_OK;
 }
 
